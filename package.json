@@ -6,7 +6,8 @@
 		"dev": "bun run --watch src/index.ts",
 		"start": "bun run src/index.ts",
 		"smoke": "bun run scripts/smoke.ts",
-		"verify:resources": "bun run scripts/verify-resources.ts"
+		"verify:resources": "bun run scripts/verify-resources.ts",
+		"verify:gateway": "bun run scripts/verify-gateway.ts"
 	},
 	"dependencies": {
 		"hono": "^4.6.0",

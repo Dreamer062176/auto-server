@@ -67,6 +67,11 @@ for (const stmt of [
 	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
 	`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
 	`ALTER TABLE users ADD COLUMN last_login_at TEXT`,
+	// model-gateway (new-api) binding, filled by an admin in the console:
+	`ALTER TABLE users ADD COLUMN newapi_token TEXT`,
+	`ALTER TABLE users ADD COLUMN newapi_base TEXT`,
+	`ALTER TABLE users ADD COLUMN newapi_user_id TEXT`,
+	`ALTER TABLE users ADD COLUMN gateway_bound_at TEXT`,
 ]) {
 	try {
 		db.run(stmt);
@@ -85,6 +90,11 @@ export interface UserRow {
 	role: string; // 'user' | 'admin'
 	status: string; // 'active' | 'disabled'
 	last_login_at: string | null;
+	// new-api gateway binding, set manually by an admin:
+	newapi_token: string | null; // the sk-... api key the client uses for /v1
+	newapi_base: string | null; // per-user gateway base override (optional)
+	newapi_user_id: string | null; // matching new-api user id (optional bookkeeping)
+	gateway_bound_at: string | null;
 }
 
 export interface AuthCodeRow {
@@ -137,6 +147,10 @@ export function createUser(email: string, passwordHash: string, name: string): U
 		role: "user",
 		status: "active",
 		last_login_at: null,
+		newapi_token: null,
+		newapi_base: null,
+		newapi_user_id: null,
+		gateway_bound_at: null,
 	};
 }
 
@@ -176,6 +190,23 @@ export function setUserRole(id: string, role: "user" | "admin"): void {
 
 export function updateLastLogin(id: string): void {
 	db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(nowIso(), id);
+}
+
+/** Admin binds a pre-created new-api api key (and optional base/user id) to a user. */
+export function setGatewayBinding(
+	id: string,
+	binding: { token: string | null; base?: string | null; newapiUserId?: string | null },
+): void {
+	db.prepare(
+		`UPDATE users SET newapi_token = ?, newapi_base = ?, newapi_user_id = ?, gateway_bound_at = ?, updated_at = ? WHERE id = ?`,
+	).run(
+		binding.token,
+		binding.base ?? null,
+		binding.newapiUserId ?? null,
+		binding.token ? nowIso() : null,
+		nowIso(),
+		id,
+	);
 }
 
 /** Hard delete user + every credential row they own. Prefer disabling instead. */

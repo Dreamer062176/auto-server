@@ -29,6 +29,31 @@ account.get("/api/v1/users/me", async (c) => {
 });
 
 /**
+ * Model-gateway credentials for the logged-in user. The client reads this after
+ * login and configures the OpenAI-compatible provider (base = new-api /v1,
+ * apiKey = the admin-bound sk-... key). Returns bound:false when nothing is set.
+ */
+account.get("/api/v1/gateway/credentials", async (c) => {
+	const token = normalizeBearerToken(c.req.header("authorization"));
+	if (!token) return fail(401, "unauthorized");
+	const claims = await verifyAccessToken(token);
+	if (!claims) return fail(401, "invalid_token");
+	const user = findUserById(claims.sub);
+	if (!user || user.status !== "active") return fail(401, "invalid_token");
+	const rawBase = (
+		user.newapi_base ||
+		process.env.NEWAPI_CLIENT_BASE_URL ||
+		process.env.NEWAPI_BASE_URL ||
+		""
+	)
+		.trim()
+		.replace(/\/+$/, "");
+	const apiKey = user.newapi_token?.trim() || "";
+	if (!apiKey || !rawBase) return ok({ bound: false, baseUrl: null, apiKey: null });
+	return ok({ bound: true, baseUrl: `${rawBase}/v1`, apiKey });
+});
+
+/**
  * Stub endpoints for account UI sections that are not implemented yet.
  * The client treats {success:true,data:null} as "no data" without logging out.
  */

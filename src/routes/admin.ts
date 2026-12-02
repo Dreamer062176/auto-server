@@ -12,6 +12,7 @@ import {
 	findWebSession,
 	listResources,
 	listUsers,
+	setGatewayBinding,
 	setResourceEnabled,
 	setUserRole,
 	setUserStatus,
@@ -86,7 +87,7 @@ ${msg ? `<div class="msg">${esc(msg)}</div>` : ""}
   <button class="btn primary" type="submit">＋ 发放账号</button>
 </form>
 <table>
-<thead><tr><th>邮箱</th><th>昵称</th><th>角色</th><th>状态</th><th>活跃会话</th><th>最近登录</th><th>创建时间</th><th>操作</th></tr></thead>
+<thead><tr><th>邮箱</th><th>昵称</th><th>角色</th><th>状态</th><th>活跃会话</th><th>最近登录</th><th>创建时间</th><th>网关</th><th>操作</th></tr></thead>
 <tbody>
 ${rows
 	.map((u) => {
@@ -99,6 +100,7 @@ ${rows
 <td>${u.active_sessions}</td>
 <td>${u.last_login_at ? esc(u.last_login_at.slice(0, 16).replace("T", " ")) : "从未"}</td>
 <td>${esc(u.created_at.slice(0, 10))}</td>
+<td><a class="btn" href="/admin/users/${u.id}/gateway">${u.newapi_token ? "已绑定" : "未绑定"}</a></td>
 <td>
   <form class="inline" method="post" action="/admin/users/${u.id}/status">
     <input type="hidden" name="status" value="${u.status === "active" ? "disabled" : "active"}"/>
@@ -189,6 +191,56 @@ admin.post("/admin/users/:id/delete", async (c) => {
 		return done(c, null, "系统必须保留至少一名管理员");
 	deleteUser(id);
 	return done(c, null, `已删除账号 ${target.email}`);
+});
+
+// ======================= model-gateway (new-api) binding =======================
+
+function maskToken(t: string | null): string {
+	if (!t) return "";
+	if (t.length <= 8) return "••••";
+	return `${t.slice(0, 5)}…${t.slice(-4)}`;
+}
+
+function gatewayForm(u: UserRow) {
+	const defaultBase =
+		process.env.NEWAPI_CLIENT_BASE_URL ?? process.env.NEWAPI_BASE_URL ?? "http://111.229.138.79";
+	return `
+<div class="topbar">
+  <div><h1>模型网关绑定</h1><p class="sub">账号：${esc(u.email)}</p></div>
+  <div><a class="btn" href="/admin">← 返回</a></div>
+</div>
+<p class="sub">先到 new-api 后台为该用户创建令牌（sk-...），把密钥粘贴到这里绑定。用户登录后，客户端会自动取用该密钥与网关地址调用模型。</p>
+<div class="msg">${u.newapi_token ? `当前已绑定：<code>${esc(maskToken(u.newapi_token))}</code>（重新保存会覆盖）` : "当前未绑定"}</div>
+<form method="post" action="/admin/users/${u.id}/gateway">
+  <label>new-api API Key（sk-... ；留空并保存 = 解除绑定）</label>
+  <input name="token" type="text" placeholder="sk-..." style="font-family:monospace;"/>
+  <label>网关 Base（可选，留空则用 ${esc(defaultBase)}）</label>
+  <input name="base" type="text" placeholder="${esc(defaultBase)}" value="${esc(u.newapi_base ?? "")}"/>
+  <label>new-api 用户 ID（可选，便于对账）</label>
+  <input name="newapi_user_id" type="text" value="${esc(u.newapi_user_id ?? "")}"/>
+  <button class="btn primary" type="submit" style="width:100%;margin-top:16px;">保存绑定</button>
+</form>`;
+}
+
+admin.get("/admin/users/:id/gateway", (c) => {
+	const u = findUserById(c.req.param("id"));
+	if (!u) return c.redirect("/admin?msg=" + encodeURIComponent("账号不存在"));
+	return c.html(layout("网关绑定", gatewayForm(u), "card wide"));
+});
+
+admin.post("/admin/users/:id/gateway", async (c) => {
+	const u = findUserById(c.req.param("id"));
+	if (!u) return fail(404, "not_found");
+	const form = await c.req.formData();
+	const token = String(form.get("token") ?? "").trim();
+	const base = String(form.get("base") ?? "").trim();
+	const newapiUserId = String(form.get("newapi_user_id") ?? "").trim();
+	setGatewayBinding(u.id, {
+		token: token || null,
+		base: base || null,
+		newapiUserId: newapiUserId || null,
+	});
+	return done(c, null, token ? "已绑定模型网关密钥" : "已解除网关绑定");
 });
 
 function publicUser(u: UserRow) {
