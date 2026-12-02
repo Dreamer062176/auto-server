@@ -3,6 +3,7 @@ import { fail } from "./envelope";
 import { account } from "./routes/account";
 import { admin } from "./routes/admin";
 import { auth } from "./routes/auth";
+import { models } from "./routes/models";
 import { pages } from "./routes/pages";
 import { resources } from "./routes/resources";
 import { countAdmins, createUser, findUserByEmail, setUserRole } from "./db";
@@ -21,6 +22,7 @@ app.route("/", pages);
 app.route("/", auth);
 app.route("/", account);
 app.route("/", admin);
+app.route("/", models);
 app.route("/", resources);
 
 app.notFound((c) => fail(404, "not_found", `no route: ${c.req.method} ${c.req.path}`));

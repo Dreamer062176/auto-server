@@ -209,11 +209,13 @@ function gatewayForm(u: UserRow) {
   <div><h1>模型网关绑定</h1><p class="sub">账号：${esc(u.email)}</p></div>
   <div><a class="btn" href="/admin">← 返回</a></div>
 </div>
-<p class="sub">先到 new-api 后台为该用户创建令牌（sk-...），把密钥粘贴到这里绑定。用户登录后，客户端会自动取用该密钥与网关地址调用模型。</p>
-<div class="msg">${u.newapi_token ? `当前已绑定：<code>${esc(maskToken(u.newapi_token))}</code>（重新保存会覆盖）` : "当前未绑定"}</div>
+<p class="sub">到 new-api 后台为该用户创建两类凭据：<b>API Key（sk-...）</b>由客户端拿去调用模型；<b>系统访问令牌（access token，需 profile:read + usage:read 权限）</b>只保存在本服务端，用于查询余额与用量，绝不下发客户端。</p>
+<div class="msg">${u.newapi_token ? `API Key 已绑定：<code>${esc(maskToken(u.newapi_token))}</code>` : "API Key 未绑定"}${u.newapi_access_token ? ` ｜ 访问令牌已绑定：<code>${esc(maskToken(u.newapi_access_token))}</code>` : " ｜ 访问令牌未绑定"}（重新保存会覆盖，留空=清除）</div>
 <form method="post" action="/admin/users/${u.id}/gateway">
   <label>new-api API Key（sk-... ；留空并保存 = 解除绑定）</label>
   <input name="token" type="text" placeholder="sk-..." style="font-family:monospace;"/>
+  <label>new-api 系统访问令牌（access token，服务端查询余额/用量用；留空并保存 = 清除）</label>
+  <input name="access_token" type="text" placeholder="后台访问令牌（非 sk- 开头）" style="font-family:monospace;"/>
   <label>网关 Base（可选，留空则用 ${esc(defaultBase)}）</label>
   <input name="base" type="text" placeholder="${esc(defaultBase)}" value="${esc(u.newapi_base ?? "")}"/>
   <label>new-api 用户 ID（可选，便于对账）</label>
@@ -233,10 +235,12 @@ admin.post("/admin/users/:id/gateway", async (c) => {
 	if (!u) return fail(404, "not_found");
 	const form = await c.req.formData();
 	const token = String(form.get("token") ?? "").trim();
+	const accessToken = String(form.get("access_token") ?? "").trim();
 	const base = String(form.get("base") ?? "").trim();
 	const newapiUserId = String(form.get("newapi_user_id") ?? "").trim();
 	setGatewayBinding(u.id, {
 		token: token || null,
+		accessToken: accessToken || null,
 		base: base || null,
 		newapiUserId: newapiUserId || null,
 	});

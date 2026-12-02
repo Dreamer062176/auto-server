@@ -71,6 +71,7 @@ for (const stmt of [
 	`ALTER TABLE users ADD COLUMN newapi_token TEXT`,
 	`ALTER TABLE users ADD COLUMN newapi_base TEXT`,
 	`ALTER TABLE users ADD COLUMN newapi_user_id TEXT`,
+	`ALTER TABLE users ADD COLUMN newapi_access_token TEXT`,
 	`ALTER TABLE users ADD COLUMN gateway_bound_at TEXT`,
 ]) {
 	try {
@@ -94,6 +95,9 @@ export interface UserRow {
 	newapi_token: string | null; // the sk-... api key the client uses for /v1
 	newapi_base: string | null; // per-user gateway base override (optional)
 	newapi_user_id: string | null; // matching new-api user id (optional bookkeeping)
+	// new-api dashboard access token (系统访问令牌), server-side only, never sent
+	// to the client. Used to query /api/user/self + /api/log/self for billing.
+	newapi_access_token: string | null;
 	gateway_bound_at: string | null;
 }
 
@@ -150,6 +154,7 @@ export function createUser(email: string, passwordHash: string, name: string): U
 		newapi_token: null,
 		newapi_base: null,
 		newapi_user_id: null,
+		newapi_access_token: null,
 		gateway_bound_at: null,
 	};
 }
@@ -192,15 +197,21 @@ export function updateLastLogin(id: string): void {
 	db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(nowIso(), id);
 }
 
-/** Admin binds a pre-created new-api api key (and optional base/user id) to a user. */
+/** Admin binds a pre-created new-api api key (+ dashboard access token, optional base/user id) to a user. */
 export function setGatewayBinding(
 	id: string,
-	binding: { token: string | null; base?: string | null; newapiUserId?: string | null },
+	binding: {
+		token: string | null;
+		accessToken?: string | null;
+		base?: string | null;
+		newapiUserId?: string | null;
+	},
 ): void {
 	db.prepare(
-		`UPDATE users SET newapi_token = ?, newapi_base = ?, newapi_user_id = ?, gateway_bound_at = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE users SET newapi_token = ?, newapi_access_token = ?, newapi_base = ?, newapi_user_id = ?, gateway_bound_at = ?, updated_at = ? WHERE id = ?`,
 	).run(
 		binding.token,
+		binding.accessToken ?? null,
 		binding.base ?? null,
 		binding.newapiUserId ?? null,
 		binding.token ? nowIso() : null,
