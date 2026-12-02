@@ -1,0 +1,426 @@
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+
+const DB_PATH = process.env.DB_PATH ?? "auth.db";
+
+export const db = new Database(DB_PATH, { create: true });
+
+db.run("PRAGMA journal_mode = WAL;");
+db.run("PRAGMA foreign_keys = ON;");
+
+db.run(`
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_codes (
+  code TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  replaced_by TEXT,
+  expires_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS resources (
+  type TEXT NOT NULL,             -- 'mcp' | 'skill' | 'plugin'
+  id TEXT NOT NULL,               -- catalog entry id (unique per type)
+  name TEXT NOT NULL,
+  description TEXT,
+  args TEXT NOT NULL,             -- JSON string[]: install args handed to the client
+  env TEXT,                       -- JSON {name,required,description,url}[]
+  notes TEXT,
+  version TEXT,
+  file_path TEXT,                 -- stored filename under RESOURCES_DIR (optional)
+  file_name TEXT,                 -- original uploaded name (optional)
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (type, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_session ON refresh_tokens (user_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_auth_codes_expiry ON auth_codes (expires_at);
+`);
+
+// --- lightweight migrations for databases created before admin support ---
+for (const stmt of [
+	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
+	`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+	`ALTER TABLE users ADD COLUMN last_login_at TEXT`,
+]) {
+	try {
+		db.run(stmt);
+	} catch {
+		/* column already exists */
+	}
+}
+
+export interface UserRow {
+	id: string;
+	email: string;
+	password_hash: string;
+	name: string;
+	created_at: string;
+	updated_at: string;
+	role: string; // 'user' | 'admin'
+	status: string; // 'active' | 'disabled'
+	last_login_at: string | null;
+}
+
+export interface AuthCodeRow {
+	code: string;
+	user_id: string;
+	redirect_uri: string;
+	expires_at: number;
+	used: number;
+}
+
+export interface RefreshTokenRow {
+	token: string;
+	user_id: string;
+	session_id: string;
+	replaced_by: string | null;
+	expires_at: number;
+	revoked: number;
+}
+
+export interface SessionRow {
+	id: string;
+	user_id: string;
+	expires_at: number;
+}
+
+const CODE_TTL_MS = 60_000;
+export const REFRESH_TTL_MS =
+	Number(process.env.REFRESH_TTL_DAYS ?? 30) * 24 * 3600 * 1000;
+export const WEB_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+
+export function nowIso(): string {
+	return new Date().toISOString();
+}
+
+// ---------- users ----------
+
+export function createUser(email: string, passwordHash: string, name: string): UserRow {
+	const id = randomUUID();
+	const ts = nowIso();
+	db.prepare(
+		`INSERT INTO users (id, email, password_hash, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+	).run(id, email.trim().toLowerCase(), passwordHash, name.trim() || email.split("@")[0], ts, ts);
+	return {
+		id,
+		email: email.trim().toLowerCase(),
+		password_hash: passwordHash,
+		name: name.trim() || email.split("@")[0],
+		created_at: ts,
+		updated_at: ts,
+		role: "user",
+		status: "active",
+		last_login_at: null,
+	};
+}
+
+export function findUserByEmail(email: string): UserRow | null {
+	return (
+		(db.prepare(`SELECT * FROM users WHERE email = ?`).get(email.trim().toLowerCase()) as
+			| UserRow
+			| null) ?? null
+	);
+}
+
+export function findUserById(id: string): UserRow | null {
+	return (db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as UserRow | null) ?? null;
+}
+
+export function updateUserPassword(id: string, passwordHash: string): void {
+	db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(
+		passwordHash,
+		nowIso(),
+		id,
+	);
+	revokeAllUserTokens(id); // password change kills all live credentials
+}
+
+export function setUserStatus(id: string, status: "active" | "disabled"): void {
+	db.prepare(`UPDATE users SET status = ?, updated_at = ? WHERE id = ?`).run(
+		status,
+		nowIso(),
+		id,
+	);
+	if (status === "disabled") revokeAllUserTokens(id);
+}
+
+export function setUserRole(id: string, role: "user" | "admin"): void {
+	db.prepare(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`).run(role, nowIso(), id);
+}
+
+export function updateLastLogin(id: string): void {
+	db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(nowIso(), id);
+}
+
+/** Hard delete user + every credential row they own. Prefer disabling instead. */
+export function deleteUser(id: string): void {
+	revokeAllUserTokens(id);
+	db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
+}
+
+export function revokeAllUserTokens(userId: string): void {
+	db.prepare(`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?`).run(userId);
+	db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+	db.prepare(`DELETE FROM auth_codes WHERE user_id = ?`).run(userId);
+}
+
+export interface AdminUserListRow extends UserRow {
+	active_sessions: number;
+}
+
+export function listUsers(query = ""): AdminUserListRow[] {
+	const like = `%${query.trim()}%`;
+	return db
+		.prepare(
+			`SELECT u.*,
+     (SELECT COUNT(*) FROM refresh_tokens rt
+      WHERE rt.user_id = u.id AND rt.revoked = 0 AND rt.expires_at > ?) AS active_sessions
+   FROM users u
+   WHERE (? = '%%' OR u.email LIKE ? OR u.name LIKE ? OR u.id LIKE ?)
+   ORDER BY u.created_at DESC LIMIT 500`,
+		)
+		.all(Date.now(), like, like, like, like) as AdminUserListRow[];
+}
+
+export function countAdmins(): number {
+	const row = db
+		.prepare(`SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'`)
+		.get() as { n: number };
+	return row.n;
+}
+
+// ---------- auth codes (one-time, 60s TTL, bound to redirect_uri) ----------
+
+export function createAuthCode(userId: string, redirectUri: string): string {
+	const code = randomToken(24);
+	db.prepare(
+		`INSERT INTO auth_codes (code, user_id, redirect_uri, expires_at) VALUES (?, ?, ?, ?)`,
+	).run(code, userId, redirectUri, Date.now() + CODE_TTL_MS);
+	return code;
+}
+
+/** Returns the code row only when valid+unused+matching redirect_uri; marks it used atomically. */
+export function consumeAuthCode(code: string, redirectUri: string | undefined): AuthCodeRow | null {
+	const row = db
+		.prepare(`SELECT * FROM auth_codes WHERE code = ? AND used = 0`)
+		.get(code) as AuthCodeRow | null;
+	if (!row) return null;
+	if (row.expires_at < Date.now()) return null;
+	if (redirectUri !== undefined && row.redirect_uri !== redirectUri) return null;
+	db.prepare(`UPDATE auth_codes SET used = 1 WHERE code = ?`).run(code);
+	return row;
+}
+
+// ---------- refresh tokens (rotating, with reuse detection) ----------
+
+export function createRefreshToken(userId: string, sessionId: string): string {
+	const token = randomToken(32);
+	db.prepare(
+		`INSERT INTO refresh_tokens (token, user_id, session_id, expires_at) VALUES (?, ?, ?, ?)`,
+	).run(token, userId, sessionId, Date.now() + REFRESH_TTL_MS);
+	return token;
+}
+
+export function findRefreshToken(token: string): RefreshTokenRow | null {
+	return (
+		(db.prepare(`SELECT * FROM refresh_tokens WHERE token = ?`).get(token) as
+			| RefreshTokenRow
+			| null) ?? null
+	);
+}
+
+export function rotateRefreshToken(oldToken: string, newToken: string): void {
+	db.prepare(`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`).run(
+		newToken,
+		oldToken,
+	);
+}
+
+/** Reuse of a revoked token is a theft signal: kill the whole session chain. */
+export function revokeSessionRefreshTokens(userId: string, sessionId: string): void {
+	db.prepare(`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND session_id = ?`).run(
+		userId,
+		sessionId,
+	);
+}
+
+// ---------- web cookie sessions ----------
+
+export function createWebSession(userId: string): string {
+	const id = randomToken(24);
+	db.prepare(`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`).run(
+		id,
+		userId,
+		Date.now() + WEB_SESSION_TTL_MS,
+	);
+	return id;
+}
+
+export function findWebSession(id: string): SessionRow | null {
+	const row = db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(id) as SessionRow | null;
+	if (!row) return null;
+	if (row.expires_at < Date.now()) {
+		db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+		return null;
+	}
+	return row;
+}
+
+export function deleteWebSession(id: string): void {
+	db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+}
+
+// ---------- resources (skills / mcp / plugin catalog) ----------
+
+export type ResourcePrimitive = "mcp" | "skill" | "plugin";
+
+export interface ResourceRow {
+	type: string;
+	id: string;
+	name: string;
+	description: string | null;
+	args: string; // JSON string[]
+	env: string | null; // JSON {name,required,description,url}[]
+	notes: string | null;
+	version: string | null;
+	file_path: string | null;
+	file_name: string | null;
+	enabled: number;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface ResourceInput {
+	type: ResourcePrimitive;
+	id: string;
+	name: string;
+	description?: string;
+	args: string[];
+	env?: { name: string; required?: boolean; description?: string; url?: string }[];
+	notes?: string;
+	version?: string;
+	filePath?: string | null;
+	fileName?: string | null;
+	enabled?: boolean;
+}
+
+export function listResources(includeDisabled = true): ResourceRow[] {
+	return db
+		.prepare(
+			`SELECT * FROM resources ${includeDisabled ? "" : "WHERE enabled = 1"}
+       ORDER BY type ASC, id ASC`,
+		)
+		.all() as ResourceRow[];
+}
+
+export function findResource(type: string, id: string): ResourceRow | null {
+	return (
+		(db.prepare(`SELECT * FROM resources WHERE type = ? AND id = ?`).get(type, id) as
+			| ResourceRow
+			| null) ?? null
+	);
+}
+
+export function upsertResource(input: ResourceInput): void {
+	const ts = nowIso();
+	const existing = findResource(input.type, input.id);
+	const args = JSON.stringify(input.args ?? []);
+	const env = input.env && input.env.length ? JSON.stringify(input.env) : null;
+	if (existing) {
+		db.prepare(
+			`UPDATE resources SET name=?, description=?, args=?, env=?, notes=?, version=?,
+         file_path=COALESCE(?, file_path), file_name=COALESCE(?, file_name), enabled=?, updated_at=?
+         WHERE type=? AND id=?`,
+		).run(
+			input.name,
+			input.description ?? null,
+			args,
+			env,
+			input.notes ?? null,
+			input.version ?? null,
+			input.filePath ?? null,
+			input.fileName ?? null,
+			input.enabled === false ? 0 : 1,
+			ts,
+			input.type,
+			input.id,
+		);
+		return;
+	}
+	db.prepare(
+		`INSERT INTO resources
+     (type, id, name, description, args, env, notes, version, file_path, file_name, enabled, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	).run(
+		input.type,
+		input.id,
+		input.name,
+		input.description ?? null,
+		args,
+		env,
+		input.notes ?? null,
+		input.version ?? null,
+		input.filePath ?? null,
+		input.fileName ?? null,
+		input.enabled === false ? 0 : 1,
+		ts,
+		ts,
+	);
+}
+
+export function deleteResource(type: string, id: string): ResourceRow | null {
+	const row = findResource(type, id);
+	db.prepare(`DELETE FROM resources WHERE type = ? AND id = ?`).run(type, id);
+	return row;
+}
+
+export function setResourceEnabled(type: string, id: string, enabled: boolean): void {
+	db.prepare(`UPDATE resources SET enabled = ?, updated_at = ? WHERE type = ? AND id = ?`).run(
+		enabled ? 1 : 0,
+		nowIso(),
+		type,
+		id,
+	);
+}
+
+/** Housekeeping: drop expired codes/sessions; call periodically or on boot. */
+export function purgeExpired(): void {
+	const now = Date.now();
+	db.prepare(`DELETE FROM auth_codes WHERE expires_at < ?`).run(now);
+	db.prepare(`DELETE FROM sessions WHERE expires_at < ?`).run(now);
+	db.prepare(`DELETE FROM refresh_tokens WHERE expires_at < ?`).run(now);
+}
+
+purgeExpired();
+
+function randomToken(bytes: number): string {
+	const arr = new Uint8Array(bytes);
+	crypto.getRandomValues(arr);
+	return Buffer.from(arr).toString("hex");
+}
