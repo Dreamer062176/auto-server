@@ -424,7 +424,7 @@ admin.get("/admin/users/:id/gateway", (c) => {
 		adminPage(
 			"网关绑定",
 			"accounts",
-			gatewayView(user),
+			`${pageNotice(c.req.query("msg"))}${pageNotice(c.req.query("error"), "error")}${gatewayView(user)}`,
 			currentAdmin(c)!.email,
 			user.email,
 		),

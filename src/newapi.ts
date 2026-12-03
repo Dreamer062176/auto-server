@@ -205,9 +205,16 @@ export async function revealTokenKey(id: number): Promise<string> {
 		`/api/token/${id}/key`,
 		"POST",
 	);
-	if (typeof data?.key !== "string" || !data.key.startsWith("sk-"))
+	if (
+		typeof data?.key !== "string" ||
+		!data.key ||
+		data.key === "sk-" ||
+		data.key.length > 509 ||
+		!/^[A-Za-z0-9_-]+$/.test(data.key)
+	)
 		throw new GatewayError("gateway_token_key_invalid", 409);
-	return data.key;
+	// new-api returns the stored key without the client-facing sk- prefix.
+	return data.key.startsWith("sk-") ? data.key : `sk-${data.key}`;
 }
 export async function remoteToken(id: number): Promise<RemoteToken> {
 	const token = await adminRequest<RemoteToken>(`/api/token/${id}`);

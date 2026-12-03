@@ -15,6 +15,7 @@ let nextUserId = 40,
 	failLogs = false,
 	wrongLogs = false,
 	manageProof = true;
+let revealWithPrefix = false;
 // Legacy per-user new-api accounts (kept only for the manual-binding fallback).
 const remoteUsers = new Map<
 	number,
@@ -161,7 +162,7 @@ const upstream = Bun.serve({
 		const reveal = u.pathname.match(/^\/api\/token\/(\d+)\/key$/);
 		if (reveal && req.method === "POST")
 			return tokens.has(Number(reveal[1]))
-				? ok({ key: `sk-token-${reveal[1]}` })
+				? ok({ key: `${revealWithPrefix ? "sk-" : ""}token-${reveal[1]}` })
 				: new Response("not found", { status: 404 });
 		const tokenId = u.pathname.match(/^\/api\/token\/(\d+)$/)?.[1];
 		if (tokenId)
@@ -447,6 +448,15 @@ describe("per-key wallet control layer", () => {
 		expect(JSON.stringify(store.db.query("SELECT * FROM gateway_operations").all())).not.toContain(
 			adminToken,
 		);
+	});
+	test("key reveal accepts raw and already-prefixed gateway keys", async () => {
+		expect(await newapi.revealTokenKey(tokenId)).toBe(`sk-token-${tokenId}`);
+		revealWithPrefix = true;
+		try {
+			expect(await newapi.revealTokenKey(tokenId)).toBe(`sk-token-${tokenId}`);
+		} finally {
+			revealWithPrefix = false;
+		}
 	});
 	test("lost create response recovers by exact token name without a duplicate", async () => {
 		loseCreate = true;
