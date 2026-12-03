@@ -538,6 +538,12 @@ describe("per-key wallet control layer", () => {
 			authorization: `Bearer workos:${token}`,
 		});
 		expect(r.json.data.apiKey).toBe(key);
+		// The ready branch carries the same binding state fields as the
+		// not-ready branch so clients can read one shape.
+		expect(r.json.data.state).toBe("ready");
+		expect(r.json.data.configured).toBe(true);
+		expect(typeof r.json.data.version).toBe("number");
+		expect(r.json.data.tokenId).toBe(tokenId);
 		expect(r.response.headers.get("cache-control")).toBe("no-store");
 		expect(
 			(
@@ -682,7 +688,7 @@ describe("per-key wallet control layer", () => {
 				await call("/api/v1/gateway/models", "GET", undefined, {
 					authorization: `Bearer ${token}`,
 				})
-			).json.data.data,
+			).json.data.models,
 		).toEqual([{ id: `model-${tokenId}`, name: `model-${tokenId}` }]);
 		expect(
 			(await call("/api/v1/ai/cline/recommended-models")).json.free,

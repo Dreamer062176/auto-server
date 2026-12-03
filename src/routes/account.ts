@@ -55,7 +55,9 @@ account.get("/api/v1/gateway/status", async (c) => {
 	return ok(pb);
 });
 account.get("/api/v1/gateway/models", async (c) =>
-	ok({ data: await personalModels(c.get("user").id) }),
+	// Field is `models`, not a nested `data`, so the envelope decodes to
+	// `{ success, data: { models: [...] } }` for clients.
+	ok({ models: await personalModels(c.get("user").id) }),
 );
 account.get("/api/v1/users/:userId/balance", async (c) => {
 	const userId = c.get("user").id,

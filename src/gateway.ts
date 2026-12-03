@@ -227,11 +227,13 @@ export async function credentials(userId: string) {
 		};
 	if ((await observe(userId)).status !== 1)
 		throw new GatewayError("gateway_user_disabled", 409);
+	// Both branches carry the same binding state fields so clients never
+	// have to special-case the ready shape (state/configured/migrationNote).
 	return {
 		bound: true,
 		baseUrl: modelBase(),
 		apiKey: unseal(b.key_cipher, userId),
-		version: b.version,
+		...publicBinding(userId),
 	};
 }
 export async function personalModels(userId: string) {

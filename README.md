@@ -42,8 +42,8 @@ Windows 安装 Edge 后，可运行 `bun run verify:admin-ui` 验证真实浏览
 ## 已交付的账户与网关流程
 
 - 自动建钥钱包：开通任务调用 `POST /api/token/` 在管理员名下新建一把 key（new-api 的 AddToken 只能绑到令牌归属账号），随后按唯一名称 `ac_...` 回查取得 id、调 `POST /api/token/:id/key` 取回明文，用 AES-256-GCM 按用户 ID 加密入库并直接置为 `ready`。若建钥响应丢失，重试会按精确名称查询恢复，不会重复建钥；`NEWAPI_KEY_INITIAL_QUOTA` 大于 0 时会先给管理员共享池补充等额额度。
-- 自动下发绑定 Key：当前登录用户通过 `/api/v1/gateway/credentials` 只拿到自己的模型 Key；登录 JWT 只访问 auth-server API。本地停用或远端 key 非启用态时凭据接口拒绝返回。
-- 模型列表：用个人模型 Key 调 `/v1/models`，并按当前用户隔离。旧匿名推荐接口没有绑定个人身份，因此只返回空列表，不会把管理员或其他用户模型泄露给匿名请求。
+- 自动下发绑定 Key：当前登录用户通过 `/api/v1/gateway/credentials` 只拿到自己的模型 Key；登录 JWT 只访问 auth-server API。本地停用或远端 key 非启用态时凭据接口拒绝返回。就绪与未就绪两个分支都返回同一组绑定状态字段（`state`、`configured`、`migrationNote`、`version` 等），客户端可按同一形状解析。
+- 模型列表：`GET /api/v1/gateway/models` 返回 `{ success, data: { models: [{id, name}] } }`（内层字段名为 `models`，不再是嵌套的 `data`）；底层用个人模型 Key 调 `/v1/models`，并按当前用户隔离。旧匿名推荐接口没有绑定个人身份，因此只返回空列表，不会把管理员或其他用户模型泄露给匿名请求。
 - 余额及用量：余额直接读密钥的 `remain_quota`（管理员钱包为共享池，每 key 预算为独立额度，需保持池余额≥各 key 余额之和）。用量日志按 `token_name` 过滤并逐行回验 `token_name` 与 `token_id`，不符的单行跳过。未建钥或上游异常时软降级（余额返 0、列表返空并带 `degraded` 标记），不阻断客户端账户页；远端密钥状态与模型列表在 `GATEWAY_OBSERVE_TTL_MS`（默认 15 秒）窗口内缓存复用。
 - 充值与停用：管理员在账号档案「额度管理」按美元充值，服务端换算为 quota 后先 `add_quota` 补充管理员共享池，再 `PUT /api/token/` 回写该 key 的 `remain_quota`（UpdateToken 全量覆盖，故回传读取到的完整现有字段、只改余额，不会清掉管理员在 new-api 侧另设的分组、模型或 IP 限制；耗尽的密钥需先充值、再单独启用，上游不允许余额为零时启用）。停用/启用走 `PUT /api/token/?status_only=1` 只改密钥状态，不触碰共享池。
 - 账号状态：本地停用立即吊销该用户全部网页与 OAuth 会话，并异步停用对应密钥；当 new-api 要求安全验证时任务转入 `waiting_verification`，由管理员在 new-api 后台完成后回读确认。
