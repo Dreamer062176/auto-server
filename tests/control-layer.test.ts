@@ -378,16 +378,35 @@ describe("single system token control layer", () => {
 		expect(last.query.get("p")).toBe("2");
 		expect(last.auth).toBe(`Bearer ${adminToken}`);
 		failLogs = true;
-		expect(
-			(await call(`/api/v1/users/${user.id}/usages`, "GET", undefined, headers))
-				.status,
-		).toBe(502);
+		const failed = await call(
+			`/api/v1/users/${user.id}/usages`,
+			"GET",
+			undefined,
+			headers,
+		);
+		expect(failed.status).toBe(200);
+		expect(failed.json.data.degraded).toBe(true);
+		expect(failed.json.data.items).toEqual([]);
+		expect(failed.json.data.reason).toBe("gateway_request_failed");
+		const zeroed = await call(
+			`/api/v1/users/${user.id}/balance`,
+			"GET",
+			undefined,
+			headers,
+		);
+		expect(zeroed.json.data.balance).toBe(1500000);
+		expect(zeroed.json.data.degraded).toBeUndefined();
 		failLogs = false;
 		wrongLogs = true;
-		expect(
-			(await call(`/api/v1/users/${user.id}/usages`, "GET", undefined, headers))
-				.status,
-		).toBe(502);
+		const mismatched = await call(
+			`/api/v1/users/${user.id}/usages`,
+			"GET",
+			undefined,
+			headers,
+		);
+		expect(mismatched.status).toBe(200);
+		expect(mismatched.json.data.items).toEqual([]);
+		expect(mismatched.json.data.skipped).toBe(1);
 		wrongLogs = false;
 		expect(gateway.microUsd(1)).toBe(2);
 		expect(() => gateway.microUsd(Number.MAX_VALUE)).toThrow();

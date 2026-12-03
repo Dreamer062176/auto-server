@@ -68,6 +68,65 @@ export async function adminRequest<T>(
 	}
 	return payload.data as T;
 }
+export interface ProbeResult {
+	authOk: boolean;
+	code: string | null;
+}
+/**
+ * Non-throwing write-capability probe for the administrator token. Reaching
+ * controller-level business errors proves the scope grant; only transport,
+ * credential or access-token rule failures report authOk=false. A
+ * SECURITY_* rejection means the scope passed but a step-up proof is needed.
+ */
+export async function adminProbe(
+	path: string,
+	body: unknown,
+): Promise<ProbeResult> {
+	if (!config.gatewayBase || !config.adminToken)
+		return { authOk: false, code: "gateway_not_configured" };
+	let base: string;
+	try {
+		base = gatewayUrl(config.gatewayBase);
+	} catch {
+		return { authOk: false, code: "gateway_url_invalid" };
+	}
+	try {
+		const response = await fetch(`${base}${path}`, {
+			method: "POST",
+			redirect: "error",
+			headers: {
+				authorization: `Bearer ${config.adminToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(config.timeout),
+		});
+		const payload = (await response.json().catch(() => null)) as {
+			code?: string;
+			data?: { code?: string };
+		} | null;
+		const code =
+			(typeof payload?.code === "string" && payload.code) ||
+			(typeof payload?.data?.code === "string" && payload.data.code) ||
+			null;
+		if (response.status === 401)
+			return { authOk: false, code: code ?? "gateway_admin_unauthorized" };
+		if (response.status === 403) {
+			if (code?.startsWith("SECURITY_")) return { authOk: true, code };
+			if (
+				code === "ACCESS_TOKEN_SCOPE_DENIED" ||
+				code === "ACCESS_TOKEN_ROUTE_UNDECLARED" ||
+				code === "AUTH_SESSION_REQUIRED"
+			)
+				return { authOk: false, code };
+			return { authOk: false, code: code ?? "gateway_admin_denied" };
+		}
+		if (!response.ok) return { authOk: false, code: code ?? "gateway_request_failed" };
+		return { authOk: true, code };
+	} catch {
+		return { authOk: false, code: "gateway_unavailable" };
+	}
+}
 export async function remoteUser(id: number) {
 	const user = await adminRequest<RemoteUser>(`/api/user/${id}`);
 	if (

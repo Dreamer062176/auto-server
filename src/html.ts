@@ -102,7 +102,7 @@ document.addEventListener('submit',async event=>{
 document.addEventListener('click',async event=>{
  const trigger=event.target.closest('[data-check-connection]');if(!trigger)return;
  event.preventDefault();const result=document.getElementById('connection-result');trigger.setAttribute('aria-busy','true');trigger.disabled=true;result.hidden=false;result.className='admin-notice';result.textContent='正在检查管理员读取权限与日志接口…';
- try{const response=await fetch('/admin/gateway/status',{credentials:'same-origin',headers:{accept:'application/json'}});const payload=await response.json();if(!response.ok||!payload.success)throw new Error(failureLabels[payload.error]||'连接检查未通过，请检查网关地址、管理员角色和权限范围。');result.textContent='连接正常 · 账号与日志读取检查通过。敏感管理操作仍需单独验证。';}catch(error){result.className='admin-alert error';result.textContent=error.message||'连接检查失败，请稍后重试。';}finally{trigger.removeAttribute('aria-busy');trigger.disabled=false;}
+ try{const response=await fetch('/admin/gateway/status',{credentials:'same-origin',headers:{accept:'application/json'}});const payload=await response.json();if(!response.ok||!payload.success)throw new Error(failureLabels[payload.error]||'连接检查未通过，请检查网关地址、管理员角色和权限范围。');result.textContent='连接正常 · 账号与日志读取检查通过 · '+(payload.data.writeChecksPassed?'管理写入权限正常（敏感操作仍需单独验证）':'管理写入权限不足：'+(failureLabels[payload.data.writeCheckCode]||payload.data.writeCheckCode||'未知原因'));}catch(error){result.className='admin-alert error';result.textContent=error.message||'连接检查失败，请稍后重试。';}finally{trigger.removeAttribute('aria-busy');trigger.disabled=false;}
 });
 `;
 

@@ -45,23 +45,44 @@ account.get("/api/v1/gateway/credentials", async (c) =>
 );
 account.get("/api/v1/gateway/status", async (c) => {
 	const id = c.get("user").id;
-	if (publicBinding(id).remoteUserId) await observe(id);
+	try {
+		if (publicBinding(id).remoteUserId) await observe(id);
+	} catch (e) {
+		// Upstream failures must not hide the locally cached binding state.
+		if (!(e instanceof GatewayError)) throw e;
+	}
 	return ok(publicBinding(id));
 });
 account.get("/api/v1/gateway/models", async (c) =>
 	ok({ data: await personalModels(c.get("user").id) }),
 );
 account.get("/api/v1/users/:userId/balance", async (c) => {
-	const remote = await observe(c.get("user").id);
-	return ok({
-		balance: microUsd(remote.quota),
-		userId: c.get("user").id,
-		quota: remote.quota,
-		asOf: new Date().toISOString(),
-	});
+	const userId = c.get("user").id,
+		asOf = new Date().toISOString();
+	try {
+		const remote = await observe(userId);
+		return ok({
+			balance: microUsd(remote.quota),
+			userId,
+			quota: remote.quota,
+			asOf,
+		});
+	} catch (e) {
+		// Unbound users and upstream failures degrade to zero instead of
+		// breaking the client account page.
+		if (!(e instanceof GatewayError)) throw e;
+		return ok({
+			balance: 0,
+			userId,
+			quota: 0,
+			degraded: true,
+			reason: e.code,
+			asOf,
+		});
+	}
 });
 account.get("/api/v1/users/:userId/usages", async (c) => {
-	const remote = await observe(c.get("user").id);
+	const userId = c.get("user").id;
 	const page = Number(c.req.query("page") ?? 1),
 		size = Number(c.req.query("size") ?? 50);
 	if (
@@ -73,6 +94,24 @@ account.get("/api/v1/users/:userId/usages", async (c) => {
 		size > 100
 	)
 		return fail(400, "invalid_pagination");
+	const asOf = new Date().toISOString();
+	const degraded = (reason: string) =>
+		ok({
+			items: [],
+			total: 0,
+			page,
+			size,
+			degraded: true,
+			reason,
+			asOf,
+		});
+	let remote: Awaited<ReturnType<typeof observe>>;
+	try {
+		remote = await observe(userId);
+	} catch (e) {
+		if (!(e instanceof GatewayError)) throw e;
+		return degraded(e.code);
+	}
 	const query = new URLSearchParams({
 		username: remote.username,
 		type: "2",
@@ -95,63 +134,75 @@ account.get("/api/v1/users/:userId/usages", async (c) => {
 		return fail(400, "invalid_time_range");
 	const model = c.req.query("model_name");
 	if (model) query.set("model_name", model.slice(0, 200));
-	const result = await adminRequest<{
-		items: Record<string, unknown>[];
-		total: number;
-	}>(`/api/log/?${query}`);
-	if (
-		!Array.isArray(result?.items) ||
-		!Number.isSafeInteger(result.total) ||
-		result.total < 0
-	)
-		throw new GatewayError("gateway_invalid_response");
-	const items = result.items.map((r) => {
+	let result: { items: Record<string, unknown>[]; total: number };
+	try {
+		result = await adminRequest<{
+			items: Record<string, unknown>[];
+			total: number;
+		}>(`/api/log/?${query}`);
 		if (
-			r.user_id !== remote.id ||
-			r.username !== remote.username ||
-			r.type !== 2
+			!Array.isArray(result?.items) ||
+			!Number.isSafeInteger(result.total) ||
+			result.total < 0
 		)
-			throw new GatewayError("gateway_log_user_mismatch");
-		const quota = Number(r.quota),
-			prompt = Number(r.prompt_tokens),
-			completion = Number(r.completion_tokens),
-			timestamp = Number(r.created_at);
-		if (
-			![quota, prompt, completion, timestamp, prompt + completion].every(
-				Number.isSafeInteger,
-			) ||
-			prompt < 0 ||
-			completion < 0 ||
-			timestamp < 0 ||
-			timestamp > 8640000000000
-		)
-			throw new GatewayError("gateway_invalid_usage");
-		const credits = microUsd(quota);
-		return {
-			id: String(r.id),
-			generationId: String(r.request_id || r.id),
-			userId: c.get("user").id,
-			organizationId: "",
-			aiInferenceProviderName: "new-api",
-			aiModelName: String(r.model_name ?? ""),
-			aiModelTypeName: "",
-			promptTokens: prompt,
-			completionTokens: completion,
-			totalTokens: prompt + completion,
-			creditsUsed: credits,
-			costUsd: credits / 1000000,
-			createdAt: new Date(timestamp * 1000).toISOString(),
-			operation: "chat",
-			metadata: {},
-		};
-	});
-	return ok({
-		items,
-		total: result.total,
-		page,
-		size,
-		asOf: new Date().toISOString(),
-	});
+			throw new GatewayError("gateway_invalid_response");
+	} catch (e) {
+		if (!(e instanceof GatewayError)) throw e;
+		return degraded(e.code);
+	}
+	// A single malformed row skips itself instead of failing the whole page.
+	let skipped = 0;
+	const items = result.items
+		.map((r) => {
+			if (
+				r.user_id !== remote.id ||
+				r.username !== remote.username ||
+				r.type !== 2
+			)
+				return null;
+			const quota = Number(r.quota),
+				prompt = Number(r.prompt_tokens),
+				completion = Number(r.completion_tokens),
+				timestamp = Number(r.created_at);
+			if (
+				![quota, prompt, completion, timestamp, prompt + completion].every(
+					Number.isSafeInteger,
+				) ||
+				prompt < 0 ||
+				completion < 0 ||
+				timestamp < 0 ||
+				timestamp > 8640000000000
+			)
+				return null;
+			let credits: number;
+			try {
+				credits = microUsd(quota);
+			} catch {
+				return null;
+			}
+			return {
+				id: String(r.id),
+				generationId: String(r.request_id || r.id),
+				userId,
+				organizationId: "",
+				aiInferenceProviderName: "new-api",
+				aiModelName: String(r.model_name ?? ""),
+				aiModelTypeName: "",
+				promptTokens: prompt,
+				completionTokens: completion,
+				totalTokens: prompt + completion,
+				creditsUsed: credits,
+				costUsd: credits / 1000000,
+				createdAt: new Date(timestamp * 1000).toISOString(),
+				operation: "chat",
+				metadata: {},
+			};
+		})
+		.filter((item) => {
+			if (!item) skipped += 1;
+			return !!item;
+		});
+	return ok({ items, total: result.total, page, size, skipped, asOf });
 });
 for (const endpoint of ["plan", "remote-config", "featurebase-token"])
 	account.get(`/api/v1/users/me/${endpoint}`, () => ok(null));

@@ -18,6 +18,7 @@ import {
 	type Operation,
 } from "./gateway-store";
 import {
+	adminProbe,
 	adminRequest,
 	GatewayError,
 	modelList,
@@ -28,6 +29,14 @@ import { seal, unseal } from "./vault";
 
 export const gatewayConfigured = () =>
 	!!(config.gatewayBase && config.adminToken);
+// Short TTL caches: billing and credential routes call new-api on every
+// request; the TTL bounds staleness while absorbing account-page fan-out.
+const observeCache = new Map<string, { at: number; remote: RemoteUser }>();
+const modelsCache = new Map<string, { at: number; models: { id: string; name: string }[] }>();
+export function invalidateUserCache(userId: string) {
+	observeCache.delete(userId);
+	modelsCache.delete(userId);
+}
 export function publicBinding(userId: string) {
 	const b = bindingFor(userId);
 	return {
@@ -48,21 +57,35 @@ export async function checkConnection() {
 	await adminRequest(
 		"/api/log/?p=1&page_size=1&type=2&username=__auth_probe__",
 	);
+	// Nonexistent user id -1: reaching controller validation proves the
+	// user:write grant without side effects on any real account.
+	const write = await adminProbe("/api/user/manage", {
+		id: -1,
+		action: "enable",
+	});
 	return {
 		configured: true,
 		readChecksPassed: true,
-		writeChecksPassed: false,
+		writeChecksPassed: write.authOk,
+		writeCheckCode: write.code,
 		checkedAt: nowIso(),
 		base: config.gatewayBase,
 		clientBase: config.clientBase,
 	};
 }
-export async function observe(userId: string) {
+export async function observe(userId: string, fresh = false) {
 	const b = bindingFor(userId);
 	if (!b.remote_id) throw new GatewayError("gateway_user_not_linked", 409);
+	const cached = observeCache.get(userId);
+	if (!fresh && cached && Date.now() - cached.at < config.observeTtl) {
+		if (b.username && cached.remote.username !== b.username)
+			throw new GatewayError("gateway_user_mismatch", 409);
+		return cached.remote;
+	}
 	const remote = await remoteUser(b.remote_id);
 	if (b.username && remote.username !== b.username)
 		throw new GatewayError("gateway_user_mismatch", 409);
+	observeCache.set(userId, { at: Date.now(), remote });
 	updateBinding(userId, {
 		observed_status: remote.status,
 		observed_at: nowIso(),
@@ -134,6 +157,7 @@ export async function bindGateway(
 			observed_at: nowIso(),
 		});
 	})();
+	invalidateUserCache(userId);
 	audit(
 		actor,
 		userId,
@@ -161,10 +185,14 @@ export async function credentials(userId: string) {
 	};
 }
 export async function personalModels(userId: string) {
+	const cached = modelsCache.get(userId);
+	if (cached && Date.now() - cached.at < config.observeTtl) return cached.models;
 	const data = await credentials(userId);
 	if (!data.bound || !data.apiKey)
 		throw new GatewayError("model_key_not_bound", 409);
-	return modelList(data.apiKey);
+	const models = await modelList(data.apiKey);
+	modelsCache.set(userId, { at: Date.now(), models });
+	return models;
 }
 
 export async function runOperation(
@@ -249,14 +277,15 @@ export async function runOperation(
 				finishOperation(id, "superseded");
 				return { operation: getOperation(id)! };
 			}
-			const remote = await observe(user.id),
+			const remote = await observe(user.id, true),
 				targetStatus = op.kind === "enable" ? 1 : 2;
 			if (remote.status !== targetStatus) {
 				await adminRequest("/api/user/manage", "POST", {
 					id: b.remote_id,
 					action: op.kind,
 				});
-				if ((await observe(user.id)).status !== targetStatus)
+				invalidateUserCache(user.id);
+				if ((await observe(user.id, true)).status !== targetStatus)
 					throw new GatewayError("gateway_status_not_applied", 503, true);
 			}
 			if (

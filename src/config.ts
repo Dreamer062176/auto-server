@@ -27,6 +27,7 @@ export const config = {
 	adminToken: (process.env.NEWAPI_ADMIN_TOKEN ?? "").trim(),
 	timeout: Number(process.env.NEWAPI_TIMEOUT_MS ?? 15000),
 	quotaPerUnit: Number(process.env.NEWAPI_QUOTA_PER_UNIT ?? 500000),
+	observeTtl: Number(process.env.GATEWAY_OBSERVE_TTL_MS ?? 15000),
 	allowHttp: process.env.ALLOW_INSECURE_GATEWAY === "1",
 };
 if (
@@ -37,6 +38,12 @@ if (
 	throw new Error("NEWAPI_TIMEOUT_MS must be 100..120000");
 if (!Number.isSafeInteger(config.quotaPerUnit) || config.quotaPerUnit <= 0)
 	throw new Error("NEWAPI_QUOTA_PER_UNIT must be a positive safe integer");
+if (
+	!Number.isSafeInteger(config.observeTtl) ||
+	config.observeTtl < 0 ||
+	config.observeTtl > 60000
+)
+	throw new Error("GATEWAY_OBSERVE_TTL_MS must be 0..60000");
 
 export function gatewayUrl(base: string): string {
 	const url = new URL(base);
