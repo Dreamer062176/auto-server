@@ -11,7 +11,11 @@ process.env.APP_SECRET = "preview-secret-" + crypto.randomUUID();
 process.env.CREDENTIAL_ENCRYPTION_SECRET =
 	"preview-vault-" + crypto.randomUUID();
 const users = new Map<number, any>();
-let remoteId = 40;
+const tokens = new Map<number, any>();
+let remoteId = 40,
+	nextToken = 500,
+	pool = 0;
+const masked = (t: any) => ({ ...t });
 const upstream = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
@@ -21,6 +25,79 @@ const upstream = Bun.serve({
 		if (url.pathname === "/v1/models") return ok([{ id: "preview-model" }]);
 		if (req.headers.get("authorization") !== "Bearer preview-admin-token")
 			return new Response("denied", { status: 403 });
+		// Administrator owns the shared pool that funds every per-key wallet.
+		if (url.pathname === "/api/user/self")
+			return ok({ id: 1, username: "preview-admin", quota: pool });
+		if (url.pathname === "/api/token/search")
+			return ok({
+				items: [...tokens.values()]
+					.filter((t) =>
+						t.name.includes(url.searchParams.get("keyword") || ""),
+					)
+					.map(masked),
+				total: tokens.size,
+			});
+		if (url.pathname === "/api/token/" && req.method === "GET")
+			return ok({ items: [...tokens.values()].map(masked), total: tokens.size });
+		if (url.pathname === "/api/token/" && req.method === "POST") {
+			const body: any = await req.json();
+			const token = {
+				id: ++nextToken,
+				name: String(body.name),
+				status: 1,
+				remain_quota: Number(body.remain_quota) || 0,
+				used_quota: 0,
+				unlimited_quota: false,
+				expired_time: Number(body.expired_time),
+				group: String(body.group ?? ""),
+				model_limits_enabled: !!body.model_limits_enabled,
+				model_limits: String(body.model_limits ?? ""),
+				allow_ips: body.allow_ips ? String(body.allow_ips) : null,
+				cross_group_retry: !!body.cross_group_retry,
+				allow_user_quota_query:
+					body.allow_user_quota_query === undefined
+						? true
+						: !!body.allow_user_quota_query,
+			};
+			tokens.set(token.id, token);
+			return ok(undefined);
+		}
+		if (url.pathname === "/api/token/" && req.method === "PUT") {
+			const body: any = await req.json();
+			const token = tokens.get(Number(body.id));
+			if (token) {
+				token.status = Number(body.status);
+				if (!url.searchParams.get("status_only")) {
+					// Full update mirrors the server copying every request field.
+					token.name = String(body.name);
+					token.remain_quota = Number(body.remain_quota) || 0;
+					token.unlimited_quota = !!body.unlimited_quota;
+					token.expired_time = Number(body.expired_time);
+					token.group = String(body.group ?? "");
+					token.model_limits_enabled = !!body.model_limits_enabled;
+					token.model_limits = String(body.model_limits ?? "");
+					token.allow_ips = body.allow_ips
+						? String(body.allow_ips)
+						: null;
+					token.cross_group_retry = !!body.cross_group_retry;
+					if (body.allow_user_quota_query !== undefined)
+						token.allow_user_quota_query =
+							!!body.allow_user_quota_query;
+				}
+				return ok(masked(token));
+			}
+			return new Response("missing", { status: 404 });
+		}
+		const reveal = url.pathname.match(/^\/api\/token\/(\d+)\/key$/);
+		if (reveal && req.method === "POST")
+			return tokens.has(Number(reveal[1]))
+				? ok({ key: `sk-token-${reveal[1]}` })
+				: new Response("missing", { status: 404 });
+		const tokenById = url.pathname.match(/^\/api\/token\/(\d+)$/);
+		if (tokenById)
+			return tokens.has(Number(tokenById[1]))
+				? ok(masked(tokens.get(Number(tokenById[1]))))
+				: new Response("missing", { status: 404 });
 		if (url.pathname === "/api/user/search")
 			return ok({
 				items: [...users.values()].filter((u) =>
@@ -43,11 +120,19 @@ const upstream = Bun.serve({
 		if (url.pathname === "/api/user/")
 			return ok({ items: [...users.values()], total: users.size });
 		if (url.pathname === "/api/log/") return ok({ items: [], total: 0 });
-		if (url.pathname === "/api/user/manage")
+		if (url.pathname === "/api/user/manage") {
+			const body: any = await req.json();
+			// Funding the shared pool succeeds; enable/disable keeps the step-up
+			// proof so the connection probe still exercises the SECURITY_ branch.
+			if (body.action === "add_quota") {
+				pool += Number(body.value) || 0;
+				return ok({});
+			}
 			return Response.json(
 				{ success: false, code: "SECURITY_PROOF_REQUIRED" },
 				{ status: 403 },
 			);
+		}
 		const id = Number(url.pathname.match(/^\/api\/user\/(\d+)$/)?.[1]);
 		return users.has(id)
 			? ok(users.get(id))
@@ -57,6 +142,7 @@ const upstream = Bun.serve({
 process.env.NEWAPI_BASE_URL = upstream.url.origin;
 process.env.NEWAPI_CLIENT_BASE_URL = upstream.url.origin;
 process.env.NEWAPI_ADMIN_TOKEN = "preview-admin-token";
+process.env.NEWAPI_KEY_INITIAL_QUOTA = "500000";
 const reserve = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
@@ -238,31 +324,28 @@ try {
 		name: "新建测试用户",
 		password: "new-pass-123",
 	});
-	await wait(`document.querySelector('#initial-credential').open`);
-	await check(
-		`document.querySelector('[data-initial-password]').textContent.length>8`,
-		"开户后展示一次性网关凭据",
-	);
-	await shot("initial-credential");
-	await evaluate(
-		`document.querySelector('#initial-credential button').click()`,
-	);
 	await wait(
 		`location.pathname.startsWith('/admin/gateway/operations/')&&document.readyState==='complete'`,
 	);
+	await check(
+		`document.body.textContent.includes('已完成')`,
+		"开户自动建钥任务完成，不再下发初始密码",
+	);
+	await shot("provisioned");
 	await go("/admin/users/" + model.id);
 	await shot("account-detail");
 	await go("/admin/users/" + model.id + "/gateway");
 	await check(
-		`document.querySelector('#binding-key').required&&document.querySelector('[name=ownership_confirmed]').required`,
-		"绑定要求个人密钥与归属确认",
+		`!!document.querySelector('#topup-usd')&&document.body.textContent.includes('额度管理')`,
+		"自动建钥后就绪钱包展示额度管理",
 	);
-	await evaluate(
-		`document.querySelector('[name=ownership_confirmed]').checked=true`,
+	await check(
+		`!document.querySelector('#binding-key')`,
+		"就绪密钥不再强制手动 sk- 绑定表单",
 	);
-	await fill({ newapi_user_id: "41", token: "sk-preview-user-key" });
-	await wait(`document.body.textContent.includes('已绑定 · 原文不展示')`);
-	await shot("binding");
+	await fill({ usd: "2.50" }, 'form[action$="/topup"]');
+	await wait(`document.body.textContent.includes('已充值 $2.50')`);
+	await shot("topup");
 	await go("/admin/gateway");
 	await evaluate(`document.querySelector('[data-check-connection]').click()`);
 	await wait(
@@ -356,10 +439,7 @@ try {
 	db.db
 		.query("UPDATE sessions SET expires_at=? WHERE user_id=?")
 		.run(Date.now() + db.WEB_SESSION_TTL_MS - 16 * 60 * 1000, admin.id);
-	await evaluate(
-		`document.querySelector('[name=ownership_confirmed]').checked=true`,
-	);
-	await fill({ newapi_user_id: "41", token: "sk-preview-user-key" });
+	await fill({ usd: "1.00" }, 'form[action$="/topup"]');
 	await wait(
 		`document.querySelector('.form-feedback a')?.textContent==='重新登录'`,
 	);
@@ -370,7 +450,7 @@ try {
 		'form[action="/login"]',
 	);
 	await ready("/admin/users/" + model.id + "/gateway");
-	console.log("PASS 过期管理操作提示重新登录并返回绑定页");
+	console.log("PASS 过期管理操作提示重新登录并返回网关页");
 	if (errors.length)
 		throw new Error("Browser runtime errors: " + errors.join("\n"));
 	console.log("PASS 浏览器无未捕获异常");

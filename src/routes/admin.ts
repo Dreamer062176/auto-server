@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { config } from "../config";
 import {
 	countAdmins,
 	db,
@@ -40,8 +41,10 @@ import {
 	provision,
 	publicBinding,
 	runOperation,
+	topUpKey,
 	userOperations,
 } from "../gateway";
+import { GatewayError } from "../newapi";
 import { audit, bindingFor, getOperation } from "../gateway-store";
 
 const RESOURCES_DIR = process.env.RESOURCES_DIR ?? "resources-store";
@@ -145,6 +148,7 @@ function auditActionLabel(action: string) {
 		"gateway.provision": "开通网关账号",
 		"gateway.disable": "停用网关",
 		"gateway.enable": "恢复网关",
+		"gateway.topup": "充值额度",
 		"auth.login": "登录",
 		"auth.logout": "退出登录",
 	};
@@ -451,6 +455,35 @@ admin.post("/admin/users/:id/provision", async (c) => {
 	return c.redirect(
 		`/admin/gateway/operations/${encodeURIComponent(result.operation.id)}`,
 	);
+});
+// Top up a user's admin-owned key wallet. The USD amount is converted to
+// new-api quota units and mirrored into the shared administrator pool.
+admin.post("/admin/users/:id/topup", async (c) => {
+	const me = currentAdmin(c)!;
+	const id = c.req.param("id");
+	if (!findUserById(id)) return fail(404, "not_found");
+	const form = await readForm(c);
+	const usd = Number(String(form.get("usd") ?? "").trim());
+	if (!Number.isFinite(usd) || usd <= 0 || usd > 1_000_000) {
+		if (wantsJson(c)) return fail(400, "invalid_topup_amount");
+		return c.redirect(
+			`/admin/users/${encodeURIComponent(id)}/gateway?error=${encodeURIComponent("请输入有效的充值金额（0 至 1,000,000 美元）")}`,
+		);
+	}
+	try {
+		const result = await topUpKey(id, Math.round(usd * config.quotaPerUnit), me.id);
+		if (wantsJson(c))
+			return ok({ topped: true, message: `已充值 $${usd.toFixed(2)}`, ...result });
+		return c.redirect(
+			`/admin/users/${encodeURIComponent(id)}/gateway?msg=${encodeURIComponent(`已充值 $${usd.toFixed(2)}`)}`,
+		);
+	} catch (e) {
+		const code = e instanceof GatewayError ? e.code : "gateway_operation_failed";
+		if (wantsJson(c)) return fail(400, code);
+		return c.redirect(
+			`/admin/users/${encodeURIComponent(id)}/gateway?error=${encodeURIComponent(errorLabel(code))}`,
+		);
+	}
 });
 admin.get("/admin/gateway/status", async () => ok(await checkConnection()));
 admin.get("/admin/gateway", (c) =>

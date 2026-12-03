@@ -7,7 +7,8 @@ db.run(`CREATE TABLE IF NOT EXISTS gateway_bindings(
  username TEXT UNIQUE, key_cipher TEXT, version INTEGER NOT NULL DEFAULT 0,
  confirmed_by TEXT, confirmed_at TEXT, observed_status INTEGER, observed_at TEXT,
  state TEXT NOT NULL DEFAULT 'unprovisioned', migration_note TEXT,
- desired_status TEXT NOT NULL DEFAULT 'active'
+ desired_status TEXT NOT NULL DEFAULT 'active', token_id INTEGER,
+ token_name TEXT
 );
 CREATE TABLE IF NOT EXISTS gateway_operations(
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), actor_id TEXT NOT NULL,
@@ -27,6 +28,20 @@ if (!bindingColumns.some((c) => c.name === "desired_status"))
 	db.run(
 		"ALTER TABLE gateway_bindings ADD COLUMN desired_status TEXT NOT NULL DEFAULT 'active'",
 	);
+// SQLite rejects ADD COLUMN with a UNIQUE constraint, so the wallet columns
+// stay plain on both fresh and upgraded databases and gain uniqueness from
+// indexes instead. A unique index still allows many NULL rows, which matches
+// users whose key has not been provisioned yet.
+if (!bindingColumns.some((c) => c.name === "token_id"))
+	db.run("ALTER TABLE gateway_bindings ADD COLUMN token_id INTEGER");
+if (!bindingColumns.some((c) => c.name === "token_name"))
+	db.run("ALTER TABLE gateway_bindings ADD COLUMN token_name TEXT");
+db.run(
+	"CREATE UNIQUE INDEX IF NOT EXISTS gateway_bindings_token_id ON gateway_bindings(token_id)",
+);
+db.run(
+	"CREATE UNIQUE INDEX IF NOT EXISTS gateway_bindings_token_name ON gateway_bindings(token_name)",
+);
 
 export interface Binding {
 	user_id: string;
@@ -41,6 +56,8 @@ export interface Binding {
 	state: string;
 	migration_note: string | null;
 	desired_status: string;
+	token_id: number | null;
+	token_name: string | null;
 }
 export interface Operation {
 	id: string;
@@ -104,6 +121,8 @@ export function updateBinding(
 		"state",
 		"migration_note",
 		"desired_status",
+		"token_id",
+		"token_name",
 	];
 	const entries = Object.entries(changes).filter(
 		([k, v]) => allowed.includes(k) && v !== undefined,

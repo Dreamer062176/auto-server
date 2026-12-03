@@ -45,13 +45,14 @@ account.get("/api/v1/gateway/credentials", async (c) =>
 );
 account.get("/api/v1/gateway/status", async (c) => {
 	const id = c.get("user").id;
+	const pb = publicBinding(id);
 	try {
-		if (publicBinding(id).remoteUserId) await observe(id);
+		if (pb.tokenId || pb.remoteUserId) await observe(id);
 	} catch (e) {
 		// Upstream failures must not hide the locally cached binding state.
 		if (!(e instanceof GatewayError)) throw e;
 	}
-	return ok(publicBinding(id));
+	return ok(pb);
 });
 account.get("/api/v1/gateway/models", async (c) =>
 	ok({ data: await personalModels(c.get("user").id) }),
@@ -60,11 +61,11 @@ account.get("/api/v1/users/:userId/balance", async (c) => {
 	const userId = c.get("user").id,
 		asOf = new Date().toISOString();
 	try {
-		const remote = await observe(userId);
+		const state = await observe(userId);
 		return ok({
-			balance: microUsd(remote.quota),
+			balance: microUsd(state.quota),
 			userId,
-			quota: remote.quota,
+			quota: state.quota,
 			asOf,
 		});
 	} catch (e) {
@@ -105,19 +106,18 @@ account.get("/api/v1/users/:userId/usages", async (c) => {
 			reason,
 			asOf,
 		});
-	let remote: Awaited<ReturnType<typeof observe>>;
+	let state: Awaited<ReturnType<typeof observe>>;
 	try {
-		remote = await observe(userId);
+		state = await observe(userId);
 	} catch (e) {
 		if (!(e instanceof GatewayError)) throw e;
 		return degraded(e.code);
 	}
-	const query = new URLSearchParams({
-		username: remote.username,
-		type: "2",
-		p: String(page),
-		page_size: String(size),
-	});
+	const query = new URLSearchParams({ type: "2", p: String(page), page_size: String(size) });
+	// A per-key wallet attributes usage by token_name; a legacy user binding
+	// still filters by its new-api username.
+	if (state.kind === "token") query.set("token_name", state.name);
+	else query.set("username", state.name);
 	for (const name of ["start_timestamp", "end_timestamp"]) {
 		const value = c.req.query(name);
 		if (value !== undefined) {
@@ -154,12 +154,11 @@ account.get("/api/v1/users/:userId/usages", async (c) => {
 	let skipped = 0;
 	const items = result.items
 		.map((r) => {
-			if (
-				r.user_id !== remote.id ||
-				r.username !== remote.username ||
-				r.type !== 2
-			)
-				return null;
+			const ownerOk =
+				state.kind === "token"
+					? r.token_name === state.name && r.token_id === state.id
+					: r.user_id === state.id && r.username === state.name;
+			if (!ownerOk || r.type !== 2) return null;
 			const quota = Number(r.quota),
 				prompt = Number(r.prompt_tokens),
 				completion = Number(r.completion_tokens),

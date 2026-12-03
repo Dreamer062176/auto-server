@@ -20,10 +20,17 @@ import {
 import {
 	adminProbe,
 	adminRequest,
+	adminSelf,
+	addToAdminPool,
+	createToken,
+	findToken,
 	GatewayError,
 	modelList,
+	remoteToken,
 	remoteUser,
-	type RemoteUser,
+	revealTokenKey,
+	setTokenStatus,
+	topUpToken,
 } from "./newapi";
 import { seal, unseal } from "./vault";
 
@@ -31,7 +38,14 @@ export const gatewayConfigured = () =>
 	!!(config.gatewayBase && config.adminToken);
 // Short TTL caches: billing and credential routes call new-api on every
 // request; the TTL bounds staleness while absorbing account-page fan-out.
-const observeCache = new Map<string, { at: number; remote: RemoteUser }>();
+export interface ObservedState {
+	kind: "token" | "user";
+	id: number;
+	name: string;
+	status: number;
+	quota: number;
+}
+const observeCache = new Map<string, { at: number; state: ObservedState }>();
 const modelsCache = new Map<string, { at: number; models: { id: string; name: string }[] }>();
 export function invalidateUserCache(userId: string) {
 	observeCache.delete(userId);
@@ -42,6 +56,8 @@ export function publicBinding(userId: string) {
 	return {
 		state: b.state,
 		remoteUserId: b.remote_id,
+		tokenId: b.token_id,
+		tokenName: b.token_name,
 		username: b.username,
 		hasKey: !!b.key_cipher,
 		version: b.version,
@@ -57,6 +73,9 @@ export async function checkConnection() {
 	await adminRequest(
 		"/api/log/?p=1&page_size=1&type=2&username=__auth_probe__",
 	);
+	// Per-key wallet model needs the api_key scopes; a list call confirms the
+	// grant without side effects before any token is created.
+	await adminRequest("/api/token/?p=1&page_size=1");
 	// Nonexistent user id -1: reaching controller validation proves the
 	// user:write grant without side effects on any real account.
 	const write = await adminProbe("/api/user/manage", {
@@ -73,24 +92,50 @@ export async function checkConnection() {
 		clientBase: config.clientBase,
 	};
 }
-export async function observe(userId: string, fresh = false) {
+export async function observe(userId: string, fresh = false): Promise<ObservedState> {
 	const b = bindingFor(userId);
-	if (!b.remote_id) throw new GatewayError("gateway_user_not_linked", 409);
+	const isToken = !!b.token_id;
+	if (!isToken && !b.remote_id)
+		throw new GatewayError("gateway_user_not_linked", 409);
+	const targetId = isToken ? b.token_id! : b.remote_id!;
 	const cached = observeCache.get(userId);
 	if (!fresh && cached && Date.now() - cached.at < config.observeTtl) {
-		if (b.username && cached.remote.username !== b.username)
+		if (isToken && b.token_name && cached.state.name !== b.token_name)
+			throw new GatewayError("gateway_token_mismatch", 409);
+		if (!isToken && b.username && cached.state.name !== b.username)
 			throw new GatewayError("gateway_user_mismatch", 409);
-		return cached.remote;
+		return cached.state;
 	}
-	const remote = await remoteUser(b.remote_id);
-	if (b.username && remote.username !== b.username)
-		throw new GatewayError("gateway_user_mismatch", 409);
-	observeCache.set(userId, { at: Date.now(), remote });
+	let state: ObservedState;
+	if (isToken) {
+		const token = await remoteToken(targetId);
+		if (b.token_name && token.name !== b.token_name)
+			throw new GatewayError("gateway_token_mismatch", 409);
+		state = {
+			kind: "token",
+			id: token.id,
+			name: token.name,
+			status: token.status,
+			quota: token.remain_quota,
+		};
+	} else {
+		const remote = await remoteUser(targetId);
+		if (b.username && remote.username !== b.username)
+			throw new GatewayError("gateway_user_mismatch", 409);
+		state = {
+			kind: "user",
+			id: remote.id,
+			name: remote.username,
+			status: remote.status,
+			quota: remote.quota,
+		};
+	}
+	observeCache.set(userId, { at: Date.now(), state });
 	updateBinding(userId, {
-		observed_status: remote.status,
+		observed_status: state.status,
 		observed_at: nowIso(),
 	});
-	return remote;
+	return state;
 }
 export async function bindGateway(
 	userId: string,
@@ -168,7 +213,12 @@ export async function bindGateway(
 }
 export async function credentials(userId: string) {
 	const b = bindingFor(userId);
-	if (b.state !== "ready" || !b.key_cipher || !b.confirmed_at || !b.remote_id)
+	if (
+		b.state !== "ready" ||
+		!b.key_cipher ||
+		!b.confirmed_at ||
+		(!b.token_id && !b.remote_id)
+	)
 		return {
 			bound: false,
 			baseUrl: null,
@@ -221,7 +271,6 @@ export async function runOperation(
 	})();
 	if (!claimed) return { operation: getOperation(id)! };
 	op = getOperation(id)!;
-	let initialPassword: string | undefined;
 	try {
 		const user = findUserById(op.user_id);
 		if (!user) throw new GatewayError("local_user_missing", 409);
@@ -231,45 +280,37 @@ export async function runOperation(
 				throw new GatewayError("local_user_disabled", 409);
 			if (b.state === "migration_required")
 				throw new GatewayError("migration_confirmation_required", 409);
-			if (!b.remote_id) {
-				if (!b.username)
-					b = updateBinding(user.id, {
-						username: `ac_${randomBytes(8).toString("hex")}`,
+			if (!b.token_id) {
+				const tokenName =
+					b.token_name ??
+					updateBinding(user.id, {
+						token_name: `ac_${randomBytes(8).toString("hex")}`,
 						state: "provisioning",
-					});
-				const search = `/api/user/search?keyword=${encodeURIComponent(b.username!)}&p=1&page_size=100`;
-				let found = await adminRequest<{ items: RemoteUser[] }>(search);
-				if (!Array.isArray(found?.items))
-					throw new GatewayError("gateway_invalid_response");
-				let exact = found.items.filter((u) => u.username === b.username);
-				if (exact.length > 1)
-					throw new GatewayError("ambiguous_remote_user", 409);
-				if (!exact.length) {
-					const password = randomBytes(24).toString("base64url");
-					await adminRequest("/api/user/", "POST", {
-						username: b.username,
-						password,
-						display_name: user.name.slice(0, 20),
-						role: 1,
-					});
-					found = await adminRequest<{ items: RemoteUser[] }>(search);
-					if (!Array.isArray(found?.items))
-						throw new GatewayError("gateway_invalid_response");
-					exact = found.items.filter((u) => u.username === b.username);
-					if (exact.length === 1) initialPassword = password;
+					}).token_name!;
+				// Idempotent: reuse an already-created key on retry after a lost
+				// response, otherwise mint a fresh admin-owned wallet.
+				let token = await findToken(tokenName);
+				if (!token) {
+					if (config.keyInitialQuota > 0) {
+						const self = await adminSelf();
+						await addToAdminPool(self.id, config.keyInitialQuota);
+					}
+					token = await createToken(tokenName, config.keyInitialQuota);
 				}
-				if (
-					exact.length !== 1 ||
-					exact[0].role !== 1 ||
-					!Number.isSafeInteger(exact[0].id)
-				)
-					throw new GatewayError("gateway_user_mismatch", 409);
-				b = updateBinding(user.id, {
-					remote_id: exact[0].id,
-					state: "awaiting_key",
-					observed_status: exact[0].status,
+				const key = await revealTokenKey(token.id);
+				updateBinding(user.id, {
+					token_id: token.id,
+					token_name: token.name,
+					key_cipher: seal(key, user.id),
+					confirmed_by: op.actor_id,
+					confirmed_at: nowIso(),
+					version: bindingFor(user.id).version + 1,
+					state: "ready",
+					observed_status: token.status,
 					observed_at: nowIso(),
+					migration_note: null,
 				});
+				invalidateUserCache(user.id);
 			}
 			finishOperation(id, "succeeded");
 		} else {
@@ -277,13 +318,16 @@ export async function runOperation(
 				finishOperation(id, "superseded");
 				return { operation: getOperation(id)! };
 			}
-			const remote = await observe(user.id, true),
+			const current = await observe(user.id, true),
 				targetStatus = op.kind === "enable" ? 1 : 2;
-			if (remote.status !== targetStatus) {
-				await adminRequest("/api/user/manage", "POST", {
-					id: b.remote_id,
-					action: op.kind,
-				});
+			if (current.status !== targetStatus) {
+				if (current.kind === "token")
+					await setTokenStatus(current.id, targetStatus);
+				else
+					await adminRequest("/api/user/manage", "POST", {
+						id: b.remote_id,
+						action: op.kind,
+					});
 				invalidateUserCache(user.id);
 				if ((await observe(user.id, true)).status !== targetStatus)
 					throw new GatewayError("gateway_status_not_applied", 503, true);
@@ -318,10 +362,32 @@ export async function runOperation(
 	}
 	return {
 		operation: getOperation(id)!,
-		...(initialPassword && findUserById(op.user_id)?.status === "active"
-			? { initialPassword }
-			: {}),
 	};
+}
+/**
+ * Raise a user's key wallet by a new-api quota amount. The admin shared pool is
+ * funded first so the double-deduct model never leaves a key backed by less
+ * pool than its own remaining balance.
+ */
+export async function topUpKey(
+	userId: string,
+	addQuota: number,
+	actor: string,
+) {
+	const b = bindingFor(userId);
+	if (!b.token_id) throw new GatewayError("gateway_token_not_linked", 409);
+	if (!Number.isSafeInteger(addQuota) || addQuota <= 0)
+		throw new GatewayError("invalid_topup_amount", 400);
+	const self = await adminSelf();
+	await addToAdminPool(self.id, addQuota);
+	const token = await topUpToken(b.token_id, addQuota);
+	invalidateUserCache(userId);
+	updateBinding(userId, {
+		observed_status: token.status,
+		observed_at: nowIso(),
+	});
+	audit(actor, userId, "gateway.topup", "succeeded");
+	return { tokenId: token.id, quota: token.remain_quota };
 }
 export async function provision(userId: string, actor: string) {
 	bindingFor(userId);
@@ -335,7 +401,7 @@ export async function changeStatus(
 	const b = bindingFor(userId);
 	updateBinding(userId, { desired_status: status });
 	if (status === "disabled") disableUserAndRevokeSessions(userId);
-	if (!b.remote_id && b.state === "unprovisioned") {
+	if (!b.token_id && !b.remote_id && b.state === "unprovisioned") {
 		if (status === "active" && b.desired_status === "disabled")
 			updateBinding(userId, { state: "unprovisioned" });
 		setUserStatus(userId, status);
