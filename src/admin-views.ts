@@ -1,0 +1,119 @@
+import { esc } from "./html";
+import { config } from "./config";
+import { db, findUserById, type UserRow, type ResourceRow } from "./db";
+import { publicBinding, userOperations, gatewayConfigured } from "./gateway";
+import type { Operation } from "./gateway-store";
+
+export function label(value: string): string {
+	const names: Record<string, string> = {
+		unprovisioned: "尚未开通",
+		provisioning: "正在开通",
+		awaiting_key: "待绑定模型密钥",
+		ready: "绑定已就绪",
+		migration_required: "待确认迁移",
+		pending: "等待处理",
+		running: "处理中",
+		retryable_error: "稍后重试",
+		waiting_verification: "等待网关验证",
+		failed: "处理失败",
+		succeeded: "已完成",
+		superseded: "已被新操作取代",
+		provision: "开通账号",
+		disable: "停用网关",
+		enable: "恢复网关",
+		active: "启用",
+		disabled: "停用",
+		key_removed: "已解除密钥绑定",
+		user: "普通用户",
+		admin: "管理员",
+		key_available_admin_confirmed: "已确认模型密钥",
+	};
+	return names[value] ?? value;
+}
+export function badge(value: string) {
+	return `<span class="badge ${["ready", "succeeded"].includes(value) ? "badge-good" : ["failed", "migration_required"].includes(value) ? "badge-bad" : "badge-warn"}">${esc(label(value))}</span>`;
+}
+export function errorLabel(code: string) {
+	const messages: Record<string, string> = {
+		gateway_unavailable: "暂时无法连接网关，请检查地址和网络后重试。",
+		verification_required:
+			"请在 new-api 完成此操作需要的验证，再返回读取结果。",
+		gateway_admin_denied: "管理员令牌权限不足，请检查账号角色和授权范围。",
+		migration_confirmation_required: "请先核对旧账号映射与密钥归属。",
+		model_key_not_bound: "请先绑定该用户的个人模型密钥。",
+		gateway_user_mismatch: "网关用户与本地映射不一致，需要核对账号。",
+	};
+	return messages[code] ?? "操作尚未完成，请检查网关状态及目标用户。";
+}
+export function taskTable(rows: Operation[]) {
+	return rows.length
+		? `<div class="table-scroll"><table><thead><tr><th>用户 / 操作</th><th>状态</th><th>下一步</th><th></th></tr></thead><tbody>${rows.map((op) => `<tr><td><a class="row-title" href="/admin/users/${encodeURIComponent(op.user_id)}">${esc(findUserById(op.user_id)?.email ?? "已删除账号")}</a><span class="row-meta">${esc(label(op.kind))} · ${esc(op.updated_at.slice(0, 16).replace("T", " "))}</span></td><td>${badge(op.state)}</td><td>${esc(op.error_code ? errorLabel(op.error_code) : op.state === "succeeded" ? "无需处理" : "打开详情查看处理进度")}</td><td><a class="btn" href="/admin/gateway/operations/${encodeURIComponent(op.id)}">查看详情</a></td></tr>`).join("")}</tbody></table></div>`
+		: '<div class="empty-state"><strong>没有待处理事项</strong>需要验证、失败或重试的操作会显示在这里。</div>';
+}
+
+export function gatewayView(user: UserRow) {
+	const b = publicBinding(user.id),
+		id = encodeURIComponent(user.id),
+		remote = b.remoteUserId ?? user.newapi_user_id ?? "";
+	return `<a class="btn btn-quiet" href="/admin/users/${id}">← 返回账号档案</a>
+ ${b.migrationNote ? '<div class="admin-alert" style="margin-top:18px">历史绑定需要人工确认，请核对目标网关、用户 ID 和密钥归属。</div>' : ""}
+ <section class="admin-section admin-panel"><div class="panel-heading"><div><h2>当前连接</h2><p class="admin-muted">应用用户与普通网关账号一一关联。</p></div>${badge(b.state)}</div><div class="record-grid"><div class="record"><div class="record-label">应用用户</div><div class="record-value">${esc(user.email)}</div></div><div class="record"><div class="record-label">new-api 用户</div><div class="record-value">${esc(String(remote || "尚未关联"))}${b.username ? ` · ${esc(b.username)}` : ""}</div></div><div class="record"><div class="record-label">个人模型密钥</div><div class="record-value">${b.hasKey ? "已绑定 · 原文不展示" : "未绑定"}</div></div><div class="record"><div class="record-label">客户端模型地址</div><div class="record-value mono">${esc(config.clientBase || "未配置")}</div></div></div></section>
+ <section class="admin-section admin-panel"><div class="panel-heading"><h2>${b.remoteUserId ? "更新模型密钥" : "完成网关绑定"}</h2></div><div class="panel-body">
+ ${!b.remoteUserId ? `<ol class="step-list"><li><div><div class="step-title">确认网关账号</div><div class="step-description">已有账号直接填写用户 ID；新用户先开通普通网关账号。</div></div></li><li><div><div class="step-title">生成个人模型密钥</div><div class="step-description">通过用户自己的 new-api 登录流程生成，不使用管理员系统令牌。</div></div></li><li><div><div class="step-title">核对归属并保存</div><div class="step-description">服务端检查可用性，管理员确认密钥属于此用户。</div></div></li></ol><form data-admin-form method="post" action="/admin/users/${id}/provision"><button class="btn" type="submit" ${user.status !== "active" ? "disabled" : ""}>开通 / 续跑网关账号</button></form><hr style="border:0;border-top:1px solid var(--line);margin:22px 0"/>` : ""}
+ <form data-admin-form data-success="/admin/users/${id}/gateway" method="post" action="/admin/users/${id}/gateway"><label for="binding-user">new-api 普通用户 ID</label><input id="binding-user" name="newapi_user_id" inputmode="numeric" pattern="[0-9]+" value="${esc(String(remote))}" placeholder="例如 42" required/>
+ <label for="binding-key">${b.hasKey ? "新的个人模型 API Key" : "个人模型 API Key"}</label><input id="binding-key" name="token" type="password" autocomplete="new-password" placeholder="sk-..." required/><p class="form-help">验证成功后加密保存，不会重新显示。留空不会误删旧绑定。</p>
+ <label class="check-label"><input name="ownership_confirmed" type="checkbox" value="1" required/> 我已在 new-api 核对该密钥属于上述用户 ID</label><div class="form-actions"><button class="btn btn-primary" type="submit">验证并保存绑定</button><a class="btn" href="/admin/users/${id}">取消</a></div></form></div></section>
+ ${b.hasKey ? `<details class="admin-section"><summary>解除本应用的模型密钥绑定</summary><div class="admin-alert" style="margin-top:14px">不会撤销 new-api 中的原始密钥，已持有旧密钥的客户端仍可能访问网关。</div><form data-admin-form data-confirm="确定解除本应用的密钥绑定？这不会撤销 new-api 中的密钥。" data-success="/admin/users/${id}/gateway" method="post" action="/admin/users/${id}/gateway"><input name="newapi_user_id" type="hidden" value="${esc(String(remote))}"/><input name="token" type="hidden" value=""/><button class="btn btn-danger" type="submit">解除应用密钥绑定</button></form></details>` : ""}
+ <section class="admin-section"><h2>最近网关操作</h2><div class="admin-panel">${taskTable(userOperations(user.id))}</div></section>`;
+}
+
+export function operationsView(all: boolean) {
+	const rows = db
+		.query(
+			"SELECT * FROM gateway_operations ORDER BY updated_at DESC LIMIT 100",
+		)
+		.all() as Operation[];
+	const events = db
+		.query(
+			"SELECT actor_id,target_id,action,result,created_at FROM audit_events ORDER BY id DESC LIMIT 15",
+		)
+		.all() as {
+		actor_id: string;
+		target_id: string;
+		action: string;
+		result: string;
+		created_at: string;
+	}[];
+	return `<section class="admin-panel"><div class="panel-heading"><div><h2>网关连接</h2><p class="admin-muted">一个系统令牌，集中管理普通用户与消费查询。</p></div><span class="badge ${gatewayConfigured() ? "badge-good" : "badge-warn"}">${gatewayConfigured() ? "已配置" : "待配置"}</span></div><div class="record-grid"><div class="record"><div class="record-label">服务端地址</div><div class="record-value mono">${esc(config.gatewayBase || "未配置")}</div></div><div class="record"><div class="record-label">客户端地址</div><div class="record-value mono">${esc(config.clientBase || "未配置")}</div></div></div><div class="panel-body"><div id="connection-result" role="status" aria-live="polite" hidden></div><button class="btn" type="button" data-check-connection>检查连接与读取权限</button><p class="form-help">只读检查不会创建账号或修改额度；敏感管理操作仍需单独验证。</p></div></section>
+ <section class="admin-section admin-panel"><div class="panel-heading"><h2>操作队列</h2><div class="btn-group"><a class="btn ${!all ? "btn-primary" : ""}" href="/admin/gateway">待处理</a><a class="btn ${all ? "btn-primary" : ""}" href="/admin/gateway?view=all">全部记录</a></div></div>${taskTable(all ? rows : rows.filter((r) => !["succeeded", "superseded"].includes(r.state)))}</section>
+ <section class="admin-section"><h2>最近审计</h2><div class="admin-panel">${events.length ? `<div class="table-scroll"><table><thead><tr><th>操作</th><th>操作者</th><th>目标用户</th><th>结果</th></tr></thead><tbody>${events.map((e) => `<tr><td>${esc(({ "user.create": "创建账号", "user.register": "用户注册", "gateway.bind": "关联模型账号", "gateway.provision": "开通网关", "auth.login": "登录", "auth.logout": "退出登录", "gateway.disable": "停用网关", "gateway.enable": "恢复网关", "user.password_reset": "重置应用密码", "user.role": "修改管理角色", "user.status": "更新账号状态", "user.delete": "删除本地账号" } as Record<string, string>)[e.action] ?? e.action)}<span class="row-meta">${esc(e.created_at.slice(0, 16).replace("T", " "))}</span></td><td class="audit-actor">${esc(findUserById(e.actor_id)?.email ?? "已删除账号")}</td><td class="audit-actor">${esc(findUserById(e.target_id)?.email ?? "已删除账号")}</td><td>${esc(label(e.result))}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty-state">暂无审计记录。</div>'}</div></section>`;
+}
+
+export function operationView(op: Operation) {
+	const done = ["succeeded", "superseded"].includes(op.state),
+		verify = op.state === "waiting_verification";
+	return `<div class="btn-group" style="margin-bottom:18px"><a class="btn btn-quiet" href="/admin/gateway">← 返回队列</a><a class="btn" href="/admin/users/${encodeURIComponent(op.user_id)}">账号档案</a></div><section class="admin-panel"><div class="panel-heading"><h2>${esc(label(op.kind))}</h2>${badge(op.state)}</div><div class="record-grid"><div class="record"><div class="record-label">目标用户</div><div class="record-value">${esc(findUserById(op.user_id)?.email ?? "已删除账号")}</div></div><div class="record"><div class="record-label">尝试次数</div><div class="record-value">${op.attempts} 次</div></div><div class="record"><div class="record-label">创建时间</div><div class="record-value">${esc(op.created_at.slice(0, 16).replace("T", " "))}</div></div><div class="record"><div class="record-label">最近更新</div><div class="record-value">${esc(op.updated_at.slice(0, 16).replace("T", " "))}</div></div></div><div class="panel-body"><div class="${op.error_code ? "admin-alert" : "admin-notice"}">${esc(op.error_code ? errorLabel(op.error_code) : done ? "操作已经结束，无需重复执行。" : "操作已记录，可重新读取结果。")}</div>${verify ? '<ol class="step-list"><li><div><div class="step-title">到 new-api 完成管理操作</div><div class="step-description">找到此用户，按网关要求完成对应操作及身份验证。</div></div></li><li><div><div class="step-title">返回这里读取结果</div><div class="step-description">只有确认远端结果后，本应用才会更新同步状态。</div></div></li></ol>' : !done ? '<p class="admin-muted">开户重试会先查询是否已有账号，不会重复创建。请先检查网关地址和网络。</p>' : ""}${!done ? `<form data-admin-form method="post" action="/admin/gateway/operations/${encodeURIComponent(op.id)}/reconcile"><div class="form-actions"><button class="btn btn-primary" type="submit">${verify ? "已在网关完成，读取结果" : "重新读取 / 安全重试"}</button></div></form>` : ""}<details style="margin-top:22px"><summary>技术信息</summary><p class="mono">${esc(op.id)}</p><p class="mono">${esc(op.state)}${op.error_code ? ` · ${esc(op.error_code)}` : ""}</p></details></div></section>`;
+}
+
+export function resourceFormView(row?: ResourceRow) {
+	let args = "";
+	try {
+		args = (JSON.parse(row?.args ?? "[]") as string[]).join("\n");
+	} catch {
+		args = row?.args ?? "";
+	}
+	return `<a class="btn btn-quiet" href="/admin/resources">← 返回资源市场</a><section class="admin-section admin-panel"><div class="panel-heading"><div><h2>${row ? "编辑资源" : "新增资源"}</h2><p class="admin-muted">填写安装来源，客户端将使用 git / npx 安装。</p></div></div><div class="panel-body"><form data-admin-form data-success="/admin/resources" method="post" action="/admin/resources/save" enctype="multipart/form-data"><input type="hidden" name="orig_type" value="${esc(row?.type ?? "")}"/><input type="hidden" name="orig_id" value="${esc(row?.id ?? "")}"/>
+ <div class="form-grid"><div><label for="resource-type">资源类型</label><select id="resource-type" name="type" ${row ? "disabled" : ""}>${["skill", "mcp", "plugin"].map((type) => `<option value="${type}" ${row?.type === type ? "selected" : ""}>${type === "skill" ? "Skill 技能" : type === "mcp" ? "MCP 服务" : "Plugin 插件"}</option>`).join("")}</select>${row ? `<input type="hidden" name="type" value="${esc(row.type)}"/>` : ""}</div><div><label for="resource-id">唯一标识</label><input id="resource-id" name="id" value="${esc(row?.id ?? "")}" ${row ? "readonly" : ""} placeholder="例如 team-code-review" required/></div><div><label for="resource-name">显示名称</label><input id="resource-name" name="name" value="${esc(row?.name ?? "")}" maxlength="80" required/></div><div><label for="resource-version">版本</label><input id="resource-version" name="version" value="${esc(row?.version ?? "")}" placeholder="例如 1.0.0"/></div></div>
+ <label for="resource-description">简短介绍</label><input id="resource-description" name="description" value="${esc(row?.description ?? "")}" maxlength="200"/>
+ <label for="resource-args">安装参数 · 每行一个</label><textarea id="resource-args" name="args" required placeholder="owner/repo@skill-name">${esc(args)}</textarea><p class="form-help">Skill：技能源地址。Plugin：一个 git 地址。MCP：服务名、传输方式或命令参数。</p>
+ <details class="admin-section"><summary>高级配置与附件</summary><label for="resource-env">环境变量声明 · JSON 数组</label><textarea id="resource-env" name="env" placeholder='[{"name":"API_KEY","required":true}]'>${esc(row?.env ?? "")}</textarea><label for="resource-notes">安装提示</label><input id="resource-notes" name="notes" value="${esc(row?.notes ?? "")}" maxlength="300"/><label for="resource-file">托管附件</label><input id="resource-file" name="file" type="file"/><p class="form-help">附件仅提供下载，不会替代 git / npx 安装来源。${row?.file_name ? `当前文件：${esc(row.file_name)}` : ""}</p></details>
+ <label class="check-label"><input type="checkbox" name="enabled" value="1" ${!row || row.enabled ? "checked" : ""}/> 上架到客户端资源市场</label><div class="form-actions"><button class="btn btn-primary" type="submit">保存资源</button><a class="btn" href="/admin/resources">取消</a></div></form></div></section>`;
+}
+
+export function resourcesView(
+	rows: ResourceRow[],
+	catalog: string,
+	msg?: string,
+) {
+	return `${msg ? `<div class="admin-notice" role="status">${esc(msg)}</div>` : ""}<section class="admin-panel"><div class="panel-heading"><div><h2>资源库</h2><p class="admin-muted">${rows.length} 项资源 · ${rows.filter((r) => r.enabled).length} 项已上架</p></div><a class="btn btn-primary" href="/admin/resources/new">新增资源</a></div>${rows.length ? `<div class="table-scroll"><table><thead><tr><th>名称 / 标识</th><th>类型</th><th>版本</th><th>状态</th><th></th></tr></thead><tbody>${rows.map((r) => `<tr><td><a class="row-title" href="/admin/resources/edit/${encodeURIComponent(r.type)}/${encodeURIComponent(r.id)}">${esc(r.name)}</a><span class="row-meta">${esc(r.id)}</span></td><td>${esc(r.type === "skill" ? "Skill 技能" : r.type === "mcp" ? "MCP 服务" : "Plugin 插件")}</td><td>${esc(r.version ?? "未设置")}</td><td><span class="badge ${r.enabled ? "badge-good" : ""}">${r.enabled ? "已上架" : "未上架"}</span></td><td><div class="btn-group"><a class="btn" href="/admin/resources/edit/${encodeURIComponent(r.type)}/${encodeURIComponent(r.id)}">编辑</a><form class="inline-form" data-admin-form method="post" action="/admin/resources/toggle"><input name="type" type="hidden" value="${esc(r.type)}"/><input name="id" type="hidden" value="${esc(r.id)}"/><button class="btn" type="submit">${r.enabled ? "下架" : "上架"}</button></form><form class="inline-form" data-admin-form data-confirm="删除资源后，客户端无法继续下载它的托管附件。确定删除？" method="post" action="/admin/resources/delete"><input name="type" type="hidden" value="${esc(r.type)}"/><input name="id" type="hidden" value="${esc(r.id)}"/><button class="btn btn-danger" type="submit">删除</button></form></div></td></tr>`).join("")}</tbody></table></div>` : '<div class="empty-state"><strong>资源库还是空的</strong>添加团队技能、MCP 服务或插件后，上架到客户端。</div>'}</section><section class="admin-section"><details><summary>客户端目录地址</summary><p class="mono">${esc(catalog)}</p><p class="admin-muted">把此地址设置为客户端资源市场目录，无需填写系统管理令牌。</p></details></section>`;
+}

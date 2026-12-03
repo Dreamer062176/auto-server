@@ -1,0 +1,355 @@
+import { randomBytes } from "node:crypto";
+import { config, modelBase } from "./config";
+import {
+	db,
+	disableUserAndRevokeSessions,
+	findUserById,
+	nowIso,
+	setUserStatus,
+} from "./db";
+import {
+	audit,
+	bindingFor,
+	finishOperation,
+	getOperation,
+	operationFor,
+	operationsFor,
+	updateBinding,
+	type Operation,
+} from "./gateway-store";
+import {
+	adminRequest,
+	GatewayError,
+	modelList,
+	remoteUser,
+	type RemoteUser,
+} from "./newapi";
+import { seal, unseal } from "./vault";
+
+export const gatewayConfigured = () =>
+	!!(config.gatewayBase && config.adminToken);
+export function publicBinding(userId: string) {
+	const b = bindingFor(userId);
+	return {
+		state: b.state,
+		remoteUserId: b.remote_id,
+		username: b.username,
+		hasKey: !!b.key_cipher,
+		version: b.version,
+		ownershipConfirmed: !!b.confirmed_at,
+		observedStatus: b.observed_status,
+		observedAt: b.observed_at,
+		migrationNote: b.migration_note,
+		configured: gatewayConfigured(),
+	};
+}
+export async function checkConnection() {
+	await adminRequest("/api/user/?p=1&page_size=1");
+	await adminRequest(
+		"/api/log/?p=1&page_size=1&type=2&username=__auth_probe__",
+	);
+	return {
+		configured: true,
+		readChecksPassed: true,
+		writeChecksPassed: false,
+		checkedAt: nowIso(),
+		base: config.gatewayBase,
+		clientBase: config.clientBase,
+	};
+}
+export async function observe(userId: string) {
+	const b = bindingFor(userId);
+	if (!b.remote_id) throw new GatewayError("gateway_user_not_linked", 409);
+	const remote = await remoteUser(b.remote_id);
+	if (b.username && remote.username !== b.username)
+		throw new GatewayError("gateway_user_mismatch", 409);
+	updateBinding(userId, {
+		observed_status: remote.status,
+		observed_at: nowIso(),
+	});
+	return remote;
+}
+export async function bindGateway(
+	userId: string,
+	actor: string,
+	input: { remoteId: number; key: string; confirmed: boolean; base?: string },
+) {
+	bindingFor(userId);
+	if (
+		db
+			.query(
+				"SELECT id FROM gateway_operations WHERE user_id=? AND lease_until>?",
+			)
+			.get(userId, Date.now())
+	)
+		throw new GatewayError("gateway_operation_in_progress", 409);
+	if (
+		input.base &&
+		![config.gatewayBase, config.clientBase].includes(
+			input.base.replace(/\/+$/, ""),
+		)
+	)
+		throw new GatewayError("different_gateway_requires_migration", 409);
+	if (!Number.isSafeInteger(input.remoteId) || input.remoteId < 1)
+		throw new GatewayError("invalid_remote_user_id", 400);
+	if (
+		input.key &&
+		(!input.confirmed || !input.key.startsWith("sk-") || input.key.length > 512)
+	)
+		throw new GatewayError("key_ownership_confirmation_required", 400);
+	const remote = await remoteUser(input.remoteId);
+	if (
+		bindingFor(userId).username &&
+		bindingFor(userId).username !== remote.username
+	)
+		throw new GatewayError("migration_username_mismatch", 409);
+	if (input.key) await modelList(input.key);
+	db.transaction(() => {
+		if (
+			db
+				.query(
+					"SELECT id FROM gateway_operations WHERE user_id=? AND lease_until>?",
+				)
+				.get(userId, Date.now())
+		)
+			throw new GatewayError("gateway_operation_in_progress", 409);
+		if (
+			db
+				.query(
+					"SELECT user_id FROM gateway_bindings WHERE remote_id=? AND user_id<>?",
+				)
+				.get(input.remoteId, userId)
+		)
+			throw new GatewayError("gateway_user_already_linked", 409);
+		updateBinding(userId, {
+			remote_id: remote.id,
+			username: remote.username,
+			key_cipher: input.key ? seal(input.key, userId) : null,
+			confirmed_by: input.key ? actor : null,
+			confirmed_at: input.key ? nowIso() : null,
+			version: bindingFor(userId).version + 1,
+			state: input.key ? "ready" : "awaiting_key",
+			migration_note: null,
+			observed_status: remote.status,
+			observed_at: nowIso(),
+		});
+	})();
+	audit(
+		actor,
+		userId,
+		"gateway.bind",
+		input.key ? "key_available_admin_confirmed" : "key_removed",
+	);
+	return publicBinding(userId);
+}
+export async function credentials(userId: string) {
+	const b = bindingFor(userId);
+	if (b.state !== "ready" || !b.key_cipher || !b.confirmed_at || !b.remote_id)
+		return {
+			bound: false,
+			baseUrl: null,
+			apiKey: null,
+			...publicBinding(userId),
+		};
+	if ((await observe(userId)).status !== 1)
+		throw new GatewayError("gateway_user_disabled", 409);
+	return {
+		bound: true,
+		baseUrl: modelBase(),
+		apiKey: unseal(b.key_cipher, userId),
+		version: b.version,
+	};
+}
+export async function personalModels(userId: string) {
+	const data = await credentials(userId);
+	if (!data.bound || !data.apiKey)
+		throw new GatewayError("model_key_not_bound", 409);
+	return modelList(data.apiKey);
+}
+
+export async function runOperation(
+	id: string,
+): Promise<{ operation: Operation; initialPassword?: string }> {
+	let op = getOperation(id);
+	if (!op) throw new GatewayError("operation_not_found", 404);
+	if (["succeeded", "superseded"].includes(op.state)) return { operation: op };
+	const claimed = db.transaction(() => {
+		if (
+			db
+				.query(
+					"SELECT id FROM gateway_operations WHERE user_id=? AND lease_until>? AND id<>?",
+				)
+				.get(op!.user_id, Date.now(), id)
+		)
+			return false;
+		return (
+			db
+				.query(
+					"UPDATE gateway_operations SET state='running',attempts=attempts+1,lease_until=?,updated_at=? WHERE id=? AND lease_until<=?",
+				)
+				.run(Date.now() + config.timeout * 4 + 10000, nowIso(), id, Date.now())
+				.changes === 1
+		);
+	})();
+	if (!claimed) return { operation: getOperation(id)! };
+	op = getOperation(id)!;
+	let initialPassword: string | undefined;
+	try {
+		const user = findUserById(op.user_id);
+		if (!user) throw new GatewayError("local_user_missing", 409);
+		let b = bindingFor(user.id);
+		if (op.kind === "provision") {
+			if (user.status !== "active")
+				throw new GatewayError("local_user_disabled", 409);
+			if (b.state === "migration_required")
+				throw new GatewayError("migration_confirmation_required", 409);
+			if (!b.remote_id) {
+				if (!b.username)
+					b = updateBinding(user.id, {
+						username: `ac_${randomBytes(8).toString("hex")}`,
+						state: "provisioning",
+					});
+				const search = `/api/user/search?keyword=${encodeURIComponent(b.username!)}&p=1&page_size=100`;
+				let found = await adminRequest<{ items: RemoteUser[] }>(search);
+				if (!Array.isArray(found?.items))
+					throw new GatewayError("gateway_invalid_response");
+				let exact = found.items.filter((u) => u.username === b.username);
+				if (exact.length > 1)
+					throw new GatewayError("ambiguous_remote_user", 409);
+				if (!exact.length) {
+					const password = randomBytes(24).toString("base64url");
+					await adminRequest("/api/user/", "POST", {
+						username: b.username,
+						password,
+						display_name: user.name.slice(0, 20),
+						role: 1,
+					});
+					found = await adminRequest<{ items: RemoteUser[] }>(search);
+					if (!Array.isArray(found?.items))
+						throw new GatewayError("gateway_invalid_response");
+					exact = found.items.filter((u) => u.username === b.username);
+					if (exact.length === 1) initialPassword = password;
+				}
+				if (
+					exact.length !== 1 ||
+					exact[0].role !== 1 ||
+					!Number.isSafeInteger(exact[0].id)
+				)
+					throw new GatewayError("gateway_user_mismatch", 409);
+				b = updateBinding(user.id, {
+					remote_id: exact[0].id,
+					state: "awaiting_key",
+					observed_status: exact[0].status,
+					observed_at: nowIso(),
+				});
+			}
+			finishOperation(id, "succeeded");
+		} else {
+			if (b.desired_status !== (op.kind === "enable" ? "active" : "disabled")) {
+				finishOperation(id, "superseded");
+				return { operation: getOperation(id)! };
+			}
+			const remote = await observe(user.id),
+				targetStatus = op.kind === "enable" ? 1 : 2;
+			if (remote.status !== targetStatus) {
+				await adminRequest("/api/user/manage", "POST", {
+					id: b.remote_id,
+					action: op.kind,
+				});
+				if ((await observe(user.id)).status !== targetStatus)
+					throw new GatewayError("gateway_status_not_applied", 503, true);
+			}
+			if (
+				op.kind === "enable" &&
+				bindingFor(user.id).desired_status === "active"
+			) {
+				const latestBinding = bindingFor(user.id);
+				if (latestBinding.state !== "ready" || !latestBinding.key_cipher)
+					throw new GatewayError("model_key_not_bound", 409);
+				await modelList(unseal(latestBinding.key_cipher, user.id));
+				if (bindingFor(user.id).desired_status === "active")
+					setUserStatus(user.id, "active");
+			}
+			finishOperation(id, "succeeded");
+		}
+		audit(op.actor_id, op.user_id, `gateway.${op.kind}`, "succeeded", id);
+	} catch (e) {
+		const error =
+			e instanceof GatewayError
+				? e
+				: new GatewayError("gateway_operation_failed");
+		const state =
+			error.code === "verification_required"
+				? "waiting_verification"
+				: error.retryable && op.attempts < 5
+					? "retryable_error"
+					: "failed";
+		finishOperation(id, state, error.code);
+		audit(op.actor_id, op.user_id, `gateway.${op.kind}`, state, id);
+	}
+	return {
+		operation: getOperation(id)!,
+		...(initialPassword && findUserById(op.user_id)?.status === "active"
+			? { initialPassword }
+			: {}),
+	};
+}
+export async function provision(userId: string, actor: string) {
+	bindingFor(userId);
+	return runOperation(operationFor(userId, "provision", actor).id);
+}
+export async function changeStatus(
+	userId: string,
+	actor: string,
+	status: "active" | "disabled",
+) {
+	const b = bindingFor(userId);
+	updateBinding(userId, { desired_status: status });
+	if (status === "disabled") disableUserAndRevokeSessions(userId);
+	if (!b.remote_id && b.state === "unprovisioned") {
+		if (status === "active" && b.desired_status === "disabled")
+			updateBinding(userId, { state: "unprovisioned" });
+		setUserStatus(userId, status);
+		audit(actor, userId, "user.status", status);
+		return { localStatus: status, operation: null };
+	}
+	const kind = status === "active" ? "enable" : "disable",
+		op = operationFor(userId, kind, actor);
+	// created_at represents the most recent requested intent, not a retry time.
+	db.query(
+		"UPDATE gateway_operations SET state='pending',actor_id=?,error_code=NULL,created_at=?,updated_at=? WHERE id=? AND lease_until<=?",
+	).run(actor, nowIso(), nowIso(), op.id, Date.now());
+	const result = await runOperation(op.id);
+	return { localStatus: findUserById(userId)!.status, ...result };
+}
+export async function retryDueOperations() {
+	const due = db
+		.query(
+			"SELECT id FROM gateway_operations WHERE state IN ('pending','running','retryable_error') AND next_attempt_at<=? AND lease_until<=? ORDER BY created_at LIMIT 5",
+		)
+		.all(Date.now(), Date.now()) as { id: string }[];
+	for (const op of due) await runOperation(op.id);
+}
+export function startGatewayWorker() {
+	const timer = setInterval(() => {
+		void retryDueOperations().catch(() =>
+			console.error("[gateway] worker database failure"),
+		);
+	}, 5000);
+	timer.unref();
+	return timer;
+}
+export function userOperations(userId: string) {
+	return operationsFor(userId);
+}
+export function microUsd(quota: number) {
+	if (!Number.isSafeInteger(quota))
+		throw new GatewayError("invalid_gateway_quota");
+	const sign = quota < 0 ? -1n : 1n,
+		q = BigInt(quota) * sign,
+		divisor = BigInt(config.quotaPerUnit);
+	const result = Number(sign * ((q * 1000000n + divisor / 2n) / divisor));
+	if (!Number.isSafeInteger(result))
+		throw new GatewayError("quota_out_of_display_range");
+	return result;
+}

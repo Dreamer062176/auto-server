@@ -3,18 +3,30 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
 	createUser,
 	createWebSession,
+	deleteWebSession,
 	findUserByEmail,
+	findUserById,
 	findWebSession,
 	updateLastLogin,
 	WEB_SESSION_TTL_MS,
 } from "../db";
-import { infoPage, loginPage, registerPage } from "../html";
+import { esc, infoPage, layout, loginPage, registerPage } from "../html";
 import { fail } from "../envelope";
+import { gatewayConfigured, provision, publicBinding } from "../gateway";
+import { audit } from "../gateway-store";
 
 export const pages = new Hono();
 
 const ALLOW_REGISTER = (process.env.ALLOW_REGISTER ?? "1") !== "0";
 const IS_SECURE = (process.env.BASE_URL ?? "").startsWith("https://");
+const dummyPasswordHash = Bun.password.hash(crypto.randomUUID());
+// An initial gateway password is never persisted. Claimable once by its owner.
+const onboarding = new Map<string, { password: string; expires: number }>();
+const pruneOnboarding = setInterval(() => {
+	for (const [id, item] of onboarding)
+		if (item.expires < Date.now()) onboarding.delete(id);
+}, 30000);
+pruneOnboarding.unref();
 
 // —— naive per-IP failure limiter for credential endpoints ——
 const attempts = new Map<string, { count: number; resetAt: number }>();
@@ -38,7 +50,12 @@ function clearFailures(ip: string): void {
 
 /** Only allow relative paths we own as post-login targets. */
 function safeNext(next: string | undefined): string {
-	if (next && (/^\/api\/v1\/auth\/authorize\?/.test(next) || /^\/admin(\?|$)/.test(next)))
+	if (
+		next &&
+		!/[\\\x00-\x20]/.test(next) &&
+		(/^\/api\/v1\/auth\/authorize\?/.test(next) ||
+			/^\/admin(\/|\?|$)/.test(next))
+	)
 		return next;
 	return "/";
 }
@@ -54,35 +71,65 @@ pages.get("/login", (c) => {
 });
 
 pages.post("/login", async (c) => {
-	const ip = c.req.header("x-forwarded-for") ?? "local";
+	const form = await c.req.formData();
+	const email = String(form.get("email") ?? "")
+		.trim()
+		.toLowerCase();
+	const password = String(form.get("password") ?? "");
+	const ip = `account:${email.slice(0, 254)}`;
+	for (const [key, value] of attempts)
+		if (value.resetAt < Date.now()) attempts.delete(key);
+	if (attempts.size >= 10000 && !attempts.has(ip))
+		return fail(429, "login_busy");
 	if (rateLimited(ip)) {
 		return c.html(
-			loginPage({ next: "/", error: "尝试次数过多，请 15 分钟后再试", allowRegister: ALLOW_REGISTER }),
+			loginPage({
+				next: safeNext(String(form.get("next") ?? "")),
+				error: "尝试次数过多，请 15 分钟后再试",
+				allowRegister: ALLOW_REGISTER,
+			}),
 			429,
 		);
 	}
-	const form = await c.req.formData();
-	const email = String(form.get("email") ?? "");
-	const password = String(form.get("password") ?? "");
 	const next = safeNext(String(form.get("next") ?? ""));
+	if (password.length > 1024 || email.length > 254)
+		return c.html(
+			loginPage({
+				next,
+				error: "邮箱或密码不正确",
+				allowRegister: ALLOW_REGISTER,
+			}),
+			401,
+		);
 
 	const user = findUserByEmail(email);
-	const valid =
-		user && (await Bun.password.verify(password, user.password_hash).catch(() => false));
+	const valid = await Bun.password
+		.verify(password, user?.password_hash ?? (await dummyPasswordHash))
+		.catch(() => false);
 	if (!user || !valid) {
 		recordFailure(ip);
 		return c.html(
-			loginPage({ next, error: "邮箱或密码不正确", allowRegister: ALLOW_REGISTER }),
+			loginPage({
+				next,
+				error: "邮箱或密码不正确",
+				allowRegister: ALLOW_REGISTER,
+			}),
 			401,
 		);
 	}
 	if (user.status !== "active") {
 		return c.html(
-			loginPage({ next, error: "该账号已被停用，请联系管理员", allowRegister: ALLOW_REGISTER }),
-			403,
+			loginPage({
+				next,
+				error: "邮箱或密码不正确",
+				allowRegister: ALLOW_REGISTER,
+			}),
+			401,
 		);
 	}
 	clearFailures(ip);
+	for (const [key, value] of attempts)
+		if (value.resetAt < Date.now()) attempts.delete(key);
 	updateLastLogin(user.id);
 	const sessionId = createWebSession(user.id);
 	setCookie(c, "sid", sessionId, {
@@ -96,16 +143,23 @@ pages.post("/login", async (c) => {
 });
 
 pages.get("/register", (c) => {
-	if (!ALLOW_REGISTER) return fail(403, "registration_disabled", "注册当前已关闭");
+	if (!ALLOW_REGISTER)
+		return fail(403, "registration_disabled", "注册当前已关闭");
 	return c.html(
-		registerPage({ next: c.req.query("next") ?? "/", error: c.req.query("error") }),
+		registerPage({
+			next: c.req.query("next") ?? "/",
+			error: c.req.query("error"),
+		}),
 	);
 });
 
 pages.post("/register", async (c) => {
-	if (!ALLOW_REGISTER) return fail(403, "registration_disabled", "注册当前已关闭");
+	if (!ALLOW_REGISTER)
+		return fail(403, "registration_disabled", "注册当前已关闭");
 	const form = await c.req.formData();
-	const email = String(form.get("email") ?? "").trim().toLowerCase();
+	const email = String(form.get("email") ?? "")
+		.trim()
+		.toLowerCase();
 	const name = String(form.get("name") ?? "").trim();
 	const password = String(form.get("password") ?? "");
 	const next = safeNext(String(form.get("next") ?? ""));
@@ -113,13 +167,21 @@ pages.post("/register", async (c) => {
 	if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
 		return c.html(registerPage({ next, error: "邮箱格式不正确" }), 400);
 	}
-	if (password.length < 8) {
+	if (password.length < 8 || password.length > 1024 || email.length > 254) {
 		return c.html(registerPage({ next, error: "密码至少 8 位" }), 400);
 	}
 	if (findUserByEmail(email)) {
 		return c.html(registerPage({ next, error: "该邮箱已被注册" }), 400);
 	}
-	const user = createUser(email, await Bun.password.hash(password), name);
+	let user: any;
+	try {
+		user = createUser(email, await Bun.password.hash(password), name);
+	} catch {
+		return c.html(
+			registerPage({ next, error: "注册暂不可用，请稍后重试" }),
+			503,
+		);
+	}
 	const sessionId = createWebSession(user.id);
 	setCookie(c, "sid", sessionId, {
 		httpOnly: true,
@@ -128,12 +190,59 @@ pages.post("/register", async (c) => {
 		maxAge: Math.floor(WEB_SESSION_TTL_MS / 1000),
 		path: "/",
 	});
+	audit(user.id, user.id, "user.register", "succeeded");
+	if (gatewayConfigured()) {
+		try {
+			const result = await provision(user.id, user.id);
+			if (result.initialPassword)
+				onboarding.set(user.id, {
+					password: result.initialPassword,
+					expires: Date.now() + 120000,
+				});
+		} catch (error) {
+			console.error(
+				"[auth-server] gateway provision deferred",
+				error instanceof Error ? error.name : "Error",
+			);
+		}
+		return c.redirect(`/gateway/onboarding?next=${encodeURIComponent(next)}`);
+	}
 	return c.redirect(next);
 });
 
+pages.get("/gateway/onboarding", (c) => {
+	const sid = getCookie(c, "sid"),
+		session = sid ? findWebSession(sid) : null;
+	const user = session ? findUserById(session.user_id) : null;
+	if (!session || user?.status !== "active") return c.redirect("/login");
+	const entry = onboarding.get(session.user_id);
+	onboarding.delete(session.user_id);
+	for (const [id, item] of onboarding)
+		if (item.expires < Date.now()) onboarding.delete(id);
+	const binding = publicBinding(session.user_id);
+	const password = entry && entry.expires > Date.now() ? entry.password : null;
+	return c.html(
+		layout(
+			"网关账号初始化",
+			`<h1>网关账号初始化</h1><p class="sub">状态：${esc(binding.state)}</p><p>网关用户名：<code>${esc(binding.username ?? "尚未开通")}</code></p>${password ? `<p>初始密码仅显示本次，请妥善交付本人并在 new-api 完成改密及模型密钥创建</p><p><code>${esc(password)}</code></p>` : "<p>未显示初始密码时，请联系管理员在 new-api 完成初始化或密码重置</p>"}<p>个人模型密钥绑定后即可使用模型</p><a class="btn primary" href="${esc(safeNext(c.req.query("next")))}">继续</a>`,
+		),
+	);
+});
+
 pages.get("/logout", (c) => {
+	return c.html(
+		layout(
+			"退出登录",
+			'<h1>退出登录</h1><form method="post" action="/logout"><button type="submit">确认退出</button></form>',
+		),
+	);
+});
+pages.post("/logout", (c) => {
 	const sid = getCookie(c, "sid");
-	if (sid) deleteCookie(c, "sid", { path: "/" });
+	if (sid) {
+		deleteWebSession(sid);
+		deleteCookie(c, "sid", { path: "/" });
+	}
 	return c.html(infoPage("已退出登录", "可以关闭此页面。"));
 });
 

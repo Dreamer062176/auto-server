@@ -19,7 +19,8 @@ function check(label: string, cond: boolean): void {
 
 function decodeJwt(token: string): Record<string, unknown> {
 	const parts = token.split(".");
-	if (parts.length !== 3) throw new Error(`not a JWT: ${token.slice(0, 20)}...`);
+	if (parts.length !== 3)
+		throw new Error(`not a JWT: ${token.slice(0, 20)}...`);
 	return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
 }
 
@@ -62,7 +63,10 @@ let code = "";
 		`${BASE}/api/v1/auth/authorize?client_type=extension&redirect_uri=${encodeURIComponent(REDIRECT_URI)}`,
 		{ redirect: "manual" },
 	);
-	check("authorize (anon) => /login redirect", (res.headers.get("location") ?? "").startsWith("/login"));
+	check(
+		"authorize (anon) => /login redirect",
+		(res.headers.get("location") ?? "").startsWith("/login"),
+	);
 }
 
 // 2c) reject evil redirect_uri
@@ -96,11 +100,23 @@ let pair2: Pair;
 		}),
 	});
 	const json = (await res.json()) as { success: boolean; data: Pair };
-	check("token => success envelope", res.status === 200 && json.success === true);
+	check(
+		"token => success envelope",
+		res.status === 200 && json.success === true,
+	);
 	pair1 = json.data;
-	check("token => JWT with exp", typeof decodeJwt(pair1.accessToken).exp === "number");
-	check("token => expiresAt ISO parseable", !Number.isNaN(Date.parse(pair1.expiresAt)));
-	check("token => userInfo.clineUserId", typeof pair1.userInfo?.clineUserId === "string");
+	check(
+		"token => JWT with exp",
+		typeof decodeJwt(pair1.accessToken).exp === "number",
+	);
+	check(
+		"token => expiresAt ISO parseable",
+		!Number.isNaN(Date.parse(pair1.expiresAt)),
+	);
+	check(
+		"token => userInfo.clineUserId",
+		typeof pair1.userInfo?.clineUserId === "string",
+	);
 	check("token => refreshToken present", pair1.refreshToken.length > 20);
 
 	// code is single-use
@@ -121,48 +137,99 @@ let pair2: Pair;
 	const res = await fetch(`${BASE}/api/v1/auth/refresh`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ refreshToken: pair1.refreshToken, grantType: "refresh_token" }),
+		body: JSON.stringify({
+			refreshToken: pair1.refreshToken,
+			grantType: "refresh_token",
+		}),
 	});
 	const json = (await res.json()) as { success: boolean; data: Pair };
 	check("refresh => rotated pair", res.status === 200 && json.success === true);
 	pair2 = json.data;
 	check("refresh => new access token", pair2.accessToken !== pair1.accessToken);
-	check("refresh => new refresh token", pair2.refreshToken !== pair1.refreshToken);
+	check(
+		"refresh => new refresh token",
+		pair2.refreshToken !== pair1.refreshToken,
+	);
 
 	// replay of the old (rotated) token must 401 AND revoke the whole chain
 	const replay = await fetch(`${BASE}/api/v1/auth/refresh`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ refreshToken: pair1.refreshToken, grantType: "refresh_token" }),
+		body: JSON.stringify({
+			refreshToken: pair1.refreshToken,
+			grantType: "refresh_token",
+		}),
 	});
 	check("refresh => reuse of old token 401", replay.status === 401);
 
 	const after = await fetch(`${BASE}/api/v1/auth/refresh`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ refreshToken: pair2.refreshToken, grantType: "refresh_token" }),
+		body: JSON.stringify({
+			refreshToken: pair2.refreshToken,
+			grantType: "refresh_token",
+		}),
 	});
 	check("refresh => chain revoked after reuse", after.status === 401);
 }
 
 // 5) users/me — plain Bearer and workos:-prefixed
 {
+	const revoked = await fetch(`${BASE}/api/v1/users/me`, {
+		headers: { authorization: `Bearer ${pair2.accessToken}` },
+	});
+	check(
+		"users/me => access revoked after refresh replay",
+		revoked.status === 401,
+	);
+	const authorize = await fetch(
+		`${BASE}/api/v1/auth/authorize?redirect_uri=${encodeURIComponent(REDIRECT_URI)}`,
+		{ headers: { cookie }, redirect: "manual" },
+	);
+	const freshCode = new URL(
+		authorize.headers.get("location")!,
+	).searchParams.get("code");
+	const signedIn = await fetch(`${BASE}/api/v1/auth/token`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({
+			grant_type: "authorization_code",
+			code: freshCode,
+			redirect_uri: REDIRECT_URI,
+		}),
+	});
+	const signedInBody = (await signedIn.json()) as { data: Pair };
+	pair2 = signedInBody.data;
 	const fresh = await fetch(`${BASE}/api/v1/auth/token`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ grant_type: "x" }),
 	});
-	check("token (garbage) => 4xx not 5xx", fresh.status >= 400 && fresh.status < 500);
+	check(
+		"token (garbage) => 4xx not 5xx",
+		fresh.status >= 400 && fresh.status < 500,
+	);
 
 	const res = await fetch(`${BASE}/api/v1/users/me`, {
 		headers: { authorization: `Bearer ${pair2.accessToken}` },
 	});
 	const json = (await res.json()) as {
 		success: boolean;
-		data: { id: string; email: string; displayName: string; organizations: unknown[] };
+		data: {
+			id: string;
+			email: string;
+			displayName: string;
+			organizations: unknown[];
+		};
 	};
-	check("users/me => ClineAccountUser shape", res.status === 200 && json.data?.email === email);
-	check("users/me => organizations array", Array.isArray(json.data?.organizations));
+	check(
+		"users/me => ClineAccountUser shape",
+		res.status === 200 && json.data?.email === email,
+	);
+	check(
+		"users/me => organizations array",
+		Array.isArray(json.data?.organizations),
+	);
 
 	const prefixed = await fetch(`${BASE}/api/v1/users/me`, {
 		headers: { authorization: `Bearer workos:${pair2.accessToken}` },

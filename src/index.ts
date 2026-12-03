@@ -1,59 +1,34 @@
-import { Hono } from "hono";
-import { fail } from "./envelope";
-import { account } from "./routes/account";
-import { admin } from "./routes/admin";
-import { auth } from "./routes/auth";
-import { models } from "./routes/models";
-import { pages } from "./routes/pages";
-import { resources } from "./routes/resources";
-import { countAdmins, createUser, findUserByEmail, setUserRole } from "./db";
+import { app } from "./app";
+import {
+	countAdmins,
+	createUser,
+	findUserByEmail,
+	purgeExpired,
+	setUserRole,
+} from "./db";
+import { startGatewayWorker } from "./gateway";
 
-const app = new Hono();
-
-// x-request-id on every response (the client collects it into error telemetry/logs)
-app.use("*", async (c, next) => {
-	c.header("x-request-id", crypto.randomUUID());
-	await next();
-});
-
-app.get("/healthz", (c) => c.json({ status: "ok" }));
-
-app.route("/", pages);
-app.route("/", auth);
-app.route("/", account);
-app.route("/", admin);
-app.route("/", models);
-app.route("/", resources);
-
-app.notFound((c) => fail(404, "not_found", `no route: ${c.req.method} ${c.req.path}`));
-
-// Any uncaught error => 503-ish 5xx so the client keeps credentials & retries
-app.onError((err, c) => {
-	console.error("[auth-server] unhandled error:", err);
-	return fail(500, "server_error", "internal error, retry later");
-});
-
-const port = Number(process.env.PORT ?? 8787);
-
-// --- bootstrap the first admin account from ADMIN_EMAIL/ADMIN_PASSWORD ---
 if (countAdmins() === 0) {
-	const adminEmail = (process.env.ADMIN_EMAIL ?? "").trim().toLowerCase();
-	const adminPassword = process.env.ADMIN_PASSWORD ?? "";
-	if (adminEmail && adminPassword.length >= 8) {
-		let u = findUserByEmail(adminEmail);
-		if (!u) u = createUser(adminEmail, await Bun.password.hash(adminPassword), "Admin");
-		if (u.role !== "admin") setUserRole(u.id, "admin");
-		console.log(`[auth-server] bootstrapped admin account: ${adminEmail}`);
-	} else {
+	const email = (process.env.ADMIN_EMAIL ?? "").trim().toLowerCase(),
+		password = process.env.ADMIN_PASSWORD ?? "";
+	if (email && password.length >= 8) {
+		const user =
+			findUserByEmail(email) ??
+			createUser(email, await Bun.password.hash(password), "Admin");
+		setUserRole(user.id, "admin");
+		console.log("[auth-server] administrator bootstrapped");
+	} else
 		console.warn(
-			"[auth-server] WARNING: no admin exists. Set ADMIN_EMAIL + ADMIN_PASSWORD (>=8 chars) and restart, or promote a user via SQL.",
+			"[auth-server] set ADMIN_EMAIL and ADMIN_PASSWORD to bootstrap an administrator",
 		);
-	}
 }
-
-console.log(`[auth-server] listening on http://0.0.0.0:${port}`);
-
+startGatewayWorker();
+const housekeeping = setInterval(purgeExpired, 3600000);
+housekeeping.unref();
+const port = Number(process.env.PORT ?? 8787);
+console.log(`[auth-server] listening on port ${port}`);
 export default {
 	port,
+	hostname: process.env.HOST ?? "0.0.0.0",
 	fetch: app.fetch,
 };

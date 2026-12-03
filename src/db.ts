@@ -67,19 +67,28 @@ for (const stmt of [
 	`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
 	`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
 	`ALTER TABLE users ADD COLUMN last_login_at TEXT`,
-	// model-gateway (new-api) binding, filled by an admin in the console:
+	// Legacy manual binding columns. Kept during migration; runtime uses gateway_bindings.
 	`ALTER TABLE users ADD COLUMN newapi_token TEXT`,
 	`ALTER TABLE users ADD COLUMN newapi_base TEXT`,
 	`ALTER TABLE users ADD COLUMN newapi_user_id TEXT`,
 	`ALTER TABLE users ADD COLUMN newapi_access_token TEXT`,
 	`ALTER TABLE users ADD COLUMN gateway_bound_at TEXT`,
 ]) {
-	try {
-		db.run(stmt);
-	} catch {
-		/* column already exists */
-	}
+	const column = stmt.match(/ADD COLUMN (\w+)/)![1];
+	const columns = db.query("PRAGMA table_info(users)").all() as {
+		name: string;
+	}[];
+	if (!columns.some((c) => c.name === column)) db.run(stmt);
 }
+
+db.run(`CREATE TABLE IF NOT EXISTS oauth_sessions (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS oauth_user ON oauth_sessions(user_id);
+INSERT OR IGNORE INTO oauth_sessions(id,user_id,expires_at)
+ SELECT session_id,user_id,MAX(expires_at) FROM refresh_tokens
+ WHERE revoked=0 AND expires_at > ${Date.now()} GROUP BY session_id,user_id;`);
 
 export interface UserRow {
 	id: string;
@@ -92,12 +101,10 @@ export interface UserRow {
 	status: string; // 'active' | 'disabled'
 	last_login_at: string | null;
 	// new-api gateway binding, set manually by an admin:
-	newapi_token: string | null; // the sk-... api key the client uses for /v1
+	newapi_token: string | null; // legacy value; encrypted into gateway_bindings on first use
 	newapi_base: string | null; // per-user gateway base override (optional)
 	newapi_user_id: string | null; // matching new-api user id (optional bookkeeping)
-	// new-api dashboard access token (系统访问令牌), server-side only, never sent
-	// to the client. Used to query /api/user/self + /api/log/self for billing.
-	newapi_access_token: string | null;
+	newapi_access_token: string | null; // legacy per-user PAT; never used by current server
 	gateway_bound_at: string | null;
 }
 
@@ -135,12 +142,23 @@ export function nowIso(): string {
 
 // ---------- users ----------
 
-export function createUser(email: string, passwordHash: string, name: string): UserRow {
+export function createUser(
+	email: string,
+	passwordHash: string,
+	name: string,
+): UserRow {
 	const id = randomUUID();
 	const ts = nowIso();
 	db.prepare(
 		`INSERT INTO users (id, email, password_hash, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-	).run(id, email.trim().toLowerCase(), passwordHash, name.trim() || email.split("@")[0], ts, ts);
+	).run(
+		id,
+		email.trim().toLowerCase(),
+		passwordHash,
+		name.trim() || email.split("@")[0],
+		ts,
+		ts,
+	);
 	return {
 		id,
 		email: email.trim().toLowerCase(),
@@ -161,22 +179,24 @@ export function createUser(email: string, passwordHash: string, name: string): U
 
 export function findUserByEmail(email: string): UserRow | null {
 	return (
-		(db.prepare(`SELECT * FROM users WHERE email = ?`).get(email.trim().toLowerCase()) as
-			| UserRow
-			| null) ?? null
+		(db
+			.prepare(`SELECT * FROM users WHERE email = ?`)
+			.get(email.trim().toLowerCase()) as UserRow | null) ?? null
 	);
 }
 
 export function findUserById(id: string): UserRow | null {
-	return (db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as UserRow | null) ?? null;
+	return (
+		(db
+			.prepare(`SELECT * FROM users WHERE id = ?`)
+			.get(id) as UserRow | null) ?? null
+	);
 }
 
 export function updateUserPassword(id: string, passwordHash: string): void {
-	db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(
-		passwordHash,
-		nowIso(),
-		id,
-	);
+	db.prepare(
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`,
+	).run(passwordHash, nowIso(), id);
 	revokeAllUserTokens(id); // password change kills all live credentials
 }
 
@@ -190,11 +210,18 @@ export function setUserStatus(id: string, status: "active" | "disabled"): void {
 }
 
 export function setUserRole(id: string, role: "user" | "admin"): void {
-	db.prepare(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`).run(role, nowIso(), id);
+	db.prepare(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`).run(
+		role,
+		nowIso(),
+		id,
+	);
 }
 
 export function updateLastLogin(id: string): void {
-	db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(nowIso(), id);
+	db.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).run(
+		nowIso(),
+		id,
+	);
 }
 
 /** Admin binds a pre-created new-api api key (+ dashboard access token, optional base/user id) to a user. */
@@ -223,11 +250,15 @@ export function setGatewayBinding(
 /** Hard delete user + every credential row they own. Prefer disabling instead. */
 export function deleteUser(id: string): void {
 	revokeAllUserTokens(id);
+	db.prepare("DELETE FROM refresh_tokens WHERE user_id=?").run(id);
 	db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
 }
 
 export function revokeAllUserTokens(userId: string): void {
-	db.prepare(`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?`).run(userId);
+	db.query("UPDATE oauth_sessions SET revoked=1 WHERE user_id=?").run(userId);
+	db.prepare(`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?`).run(
+		userId,
+	);
 	db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
 	db.prepare(`DELETE FROM auth_codes WHERE user_id = ?`).run(userId);
 }
@@ -252,9 +283,23 @@ export function listUsers(query = ""): AdminUserListRow[] {
 
 export function countAdmins(): number {
 	const row = db
-		.prepare(`SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'`)
+		.prepare(
+			`SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'`,
+		)
 		.get() as { n: number };
 	return row.n;
+}
+export function disableUserAndRevokeSessions(id: string): void {
+	db.transaction(() => {
+		db.query("UPDATE users SET status='disabled',updated_at=? WHERE id=?").run(
+			nowIso(),
+			id,
+		);
+		db.query("UPDATE oauth_sessions SET revoked=1 WHERE user_id=?").run(id);
+		db.query("UPDATE refresh_tokens SET revoked=1 WHERE user_id=?").run(id);
+		db.query("DELETE FROM sessions WHERE user_id=?").run(id);
+		db.query("DELETE FROM auth_codes WHERE user_id=?").run(id);
+	})();
 }
 
 // ---------- auth codes (one-time, 60s TTL, bound to redirect_uri) ----------
@@ -268,14 +313,22 @@ export function createAuthCode(userId: string, redirectUri: string): string {
 }
 
 /** Returns the code row only when valid+unused+matching redirect_uri; marks it used atomically. */
-export function consumeAuthCode(code: string, redirectUri: string | undefined): AuthCodeRow | null {
+export function consumeAuthCode(
+	code: string,
+	redirectUri: string | undefined,
+): AuthCodeRow | null {
 	const row = db
 		.prepare(`SELECT * FROM auth_codes WHERE code = ? AND used = 0`)
 		.get(code) as AuthCodeRow | null;
 	if (!row) return null;
-	if (row.expires_at < Date.now()) return null;
-	if (redirectUri !== undefined && row.redirect_uri !== redirectUri) return null;
-	db.prepare(`UPDATE auth_codes SET used = 1 WHERE code = ?`).run(code);
+	if (row.expires_at <= Date.now()) return null;
+	if (row.redirect_uri !== redirectUri) return null;
+	const result = db
+		.prepare(
+			`UPDATE auth_codes SET used = 1 WHERE code = ? AND used=0 AND expires_at>?`,
+		)
+		.run(code, Date.now());
+	if (result.changes !== 1) return null;
 	return row;
 }
 
@@ -291,41 +344,46 @@ export function createRefreshToken(userId: string, sessionId: string): string {
 
 export function findRefreshToken(token: string): RefreshTokenRow | null {
 	return (
-		(db.prepare(`SELECT * FROM refresh_tokens WHERE token = ?`).get(token) as
-			| RefreshTokenRow
-			| null) ?? null
+		(db
+			.prepare(`SELECT * FROM refresh_tokens WHERE token = ?`)
+			.get(token) as RefreshTokenRow | null) ?? null
 	);
 }
 
 export function rotateRefreshToken(oldToken: string, newToken: string): void {
-	db.prepare(`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`).run(
-		newToken,
-		oldToken,
-	);
+	db.prepare(
+		`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`,
+	).run(newToken, oldToken);
 }
 
 /** Reuse of a revoked token is a theft signal: kill the whole session chain. */
-export function revokeSessionRefreshTokens(userId: string, sessionId: string): void {
-	db.prepare(`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND session_id = ?`).run(
-		userId,
+export function revokeSessionRefreshTokens(
+	userId: string,
+	sessionId: string,
+): void {
+	db.query("UPDATE oauth_sessions SET revoked=1 WHERE id=? AND user_id=?").run(
 		sessionId,
+		userId,
 	);
+	db.prepare(
+		`UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND session_id = ?`,
+	).run(userId, sessionId);
 }
 
 // ---------- web cookie sessions ----------
 
 export function createWebSession(userId: string): string {
 	const id = randomToken(24);
-	db.prepare(`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`).run(
-		id,
-		userId,
-		Date.now() + WEB_SESSION_TTL_MS,
-	);
+	db.prepare(
+		`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
+	).run(id, userId, Date.now() + WEB_SESSION_TTL_MS);
 	return id;
 }
 
 export function findWebSession(id: string): SessionRow | null {
-	const row = db.prepare(`SELECT * FROM sessions WHERE id = ?`).get(id) as SessionRow | null;
+	const row = db
+		.prepare(`SELECT * FROM sessions WHERE id = ?`)
+		.get(id) as SessionRow | null;
 	if (!row) return null;
 	if (row.expires_at < Date.now()) {
 		db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
@@ -364,7 +422,12 @@ export interface ResourceInput {
 	name: string;
 	description?: string;
 	args: string[];
-	env?: { name: string; required?: boolean; description?: string; url?: string }[];
+	env?: {
+		name: string;
+		required?: boolean;
+		description?: string;
+		url?: string;
+	}[];
 	notes?: string;
 	version?: string;
 	filePath?: string | null;
@@ -383,9 +446,9 @@ export function listResources(includeDisabled = true): ResourceRow[] {
 
 export function findResource(type: string, id: string): ResourceRow | null {
 	return (
-		(db.prepare(`SELECT * FROM resources WHERE type = ? AND id = ?`).get(type, id) as
-			| ResourceRow
-			| null) ?? null
+		(db
+			.prepare(`SELECT * FROM resources WHERE type = ? AND id = ?`)
+			.get(type, id) as ResourceRow | null) ?? null
 	);
 }
 
@@ -442,13 +505,14 @@ export function deleteResource(type: string, id: string): ResourceRow | null {
 	return row;
 }
 
-export function setResourceEnabled(type: string, id: string, enabled: boolean): void {
-	db.prepare(`UPDATE resources SET enabled = ?, updated_at = ? WHERE type = ? AND id = ?`).run(
-		enabled ? 1 : 0,
-		nowIso(),
-		type,
-		id,
-	);
+export function setResourceEnabled(
+	type: string,
+	id: string,
+	enabled: boolean,
+): void {
+	db.prepare(
+		`UPDATE resources SET enabled = ?, updated_at = ? WHERE type = ? AND id = ?`,
+	).run(enabled ? 1 : 0, nowIso(), type, id);
 }
 
 /** Housekeeping: drop expired codes/sessions; call periodically or on boot. */
@@ -457,6 +521,20 @@ export function purgeExpired(): void {
 	db.prepare(`DELETE FROM auth_codes WHERE expires_at < ?`).run(now);
 	db.prepare(`DELETE FROM sessions WHERE expires_at < ?`).run(now);
 	db.prepare(`DELETE FROM refresh_tokens WHERE expires_at < ?`).run(now);
+	db.query("DELETE FROM oauth_sessions WHERE expires_at < ?").run(now);
+}
+
+export function createOAuthSession(id: string, userId: string): void {
+	db.query(
+		"INSERT INTO oauth_sessions(id,user_id,expires_at) VALUES(?,?,?)",
+	).run(id, userId, Date.now() + REFRESH_TTL_MS);
+}
+export function activeOAuthSession(id: string, userId: string): boolean {
+	return !!db
+		.query(
+			"SELECT id FROM oauth_sessions WHERE id=? AND user_id=? AND revoked=0 AND expires_at>?",
+		)
+		.get(id, userId, Date.now());
 }
 
 purgeExpired();

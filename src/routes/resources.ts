@@ -36,6 +36,8 @@ function toCatalogEntry(r: ResourceRow) {
 		id: r.id,
 		type: r.type,
 		name: r.name,
+		...(r.description ? { description: r.description } : {}),
+		...(r.version ? { version: r.version } : {}),
 		install: {
 			args,
 			...(env ? { env } : {}),
@@ -59,7 +61,8 @@ resources.get("/marketplace/catalog", (c) =>
 /** Serve an uploaded resource file (skill/plugin archive) as a download. */
 resources.get("/marketplace/files/:type/:id", (c) => {
 	const r = findResource(c.req.param("type"), c.req.param("id"));
-	if (!r || !r.file_path) return fail(404, "not_found", "file not available");
+	if (!r || !r.enabled || !r.file_path)
+		return fail(404, "not_found", "file not available");
 	const abs = join(RESOURCES_DIR, r.file_path);
 	const file = Bun.file(abs);
 	if (!existsSync(abs)) return fail(404, "not_found", "file missing on disk");

@@ -10,7 +10,11 @@ export function ok(data: unknown): Response {
 	return Response.json({ success: true, data });
 }
 
-export function fail(status: number, error: string, message?: string): Response {
+export function fail(
+	status: number,
+	error: string,
+	message?: string,
+): Response {
 	return Response.json(
 		{ success: false, error, message: message ?? error },
 		{

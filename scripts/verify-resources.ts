@@ -5,7 +5,10 @@
  *   PORT=8789 ADMIN_EMAIL=admin@test.local ADMIN_PASSWORD=adminpass123 bun run src/index.ts
  *   BASE_URL_SMOKE=http://127.0.0.1:8789 bun run scripts/verify-resources.ts
  */
-const BASE = (process.env.BASE_URL_SMOKE ?? "http://127.0.0.1:8787").replace(/\/$/, "");
+const BASE = (process.env.BASE_URL_SMOKE ?? "http://127.0.0.1:8787").replace(
+	/\/$/,
+	"",
+);
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? "admin@test.local";
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "adminpass123";
 
@@ -35,7 +38,8 @@ async function login(): Promise<string> {
 	const sid = cookies
 		.map((c) => c.split(";")[0])
 		.find((c) => c.startsWith("sid="));
-	if (!sid) throw new Error(`login did not set sid cookie (status ${res.status})`);
+	if (!sid)
+		throw new Error(`login did not set sid cookie (status ${res.status})`);
 	return sid; // "sid=...."
 }
 
@@ -51,18 +55,28 @@ async function main() {
 	fd.set("name", "演示技能");
 	fd.set("description", "smoke test skill");
 	fd.set("args", "vercel-labs/agent-skills@demo\n--ref main");
-	fd.set("env", JSON.stringify([{ name: "DEMO_KEY", required: true, description: "x" }]));
+	fd.set(
+		"env",
+		JSON.stringify([{ name: "DEMO_KEY", required: true, description: "x" }]),
+	);
 	fd.set("notes", "hello from smoke");
 	fd.set("version", "1.0.0");
 	fd.set("enabled", "1");
-	fd.set("file", new Blob([Buffer.from("print('hi')")], { type: "text/plain" }), "main.py");
+	fd.set(
+		"file",
+		new Blob([Buffer.from("print('hi')")], { type: "text/plain" }),
+		"main.py",
+	);
 	const save = await fetch(`${BASE}/admin/resources/save`, {
 		method: "POST",
 		headers: { cookie },
 		body: fd,
 		redirect: "manual",
 	});
-	check("save skill => redirect back to list", save.status === 302 || save.status === 200);
+	check(
+		"save skill => redirect back to list",
+		save.status === 302 || save.status === 200,
+	);
 
 	// 2. catalog.json must expose the entry with exact client shape
 	const catalog = await fetch(`${BASE}/marketplace/catalog.json`);
@@ -75,19 +89,34 @@ async function main() {
 		}[];
 	};
 	check("catalog => { entries: [...] }", Array.isArray(cj.entries));
-	const entry = cj.entries.find((e) => e.type === "skill" && e.id === "demo-skill");
+	const entry = cj.entries.find(
+		(e) => e.type === "skill" && e.id === "demo-skill",
+	);
 	check("catalog contains demo-skill", !!entry);
 	check(
 		"entry.install.args parsed to string[]",
-		!!entry && Array.isArray(entry.install.args) && entry.install.args[0] === "vercel-labs/agent-skills@demo",
+		!!entry &&
+			Array.isArray(entry.install.args) &&
+			entry.install.args[0] === "vercel-labs/agent-skills@demo",
 	);
-	check("entry.install.env present", !!entry && Array.isArray(entry.install.env) && entry.install.env.length === 1);
-	check("entry.install.notes present", !!entry && entry.install.notes === "hello from smoke");
+	check(
+		"entry.install.env present",
+		!!entry &&
+			Array.isArray(entry.install.env) &&
+			entry.install.env.length === 1,
+	);
+	check(
+		"entry.install.notes present",
+		!!entry && entry.install.notes === "hello from smoke",
+	);
 
 	// 3. uploaded file download
 	const dl = await fetch(`${BASE}/marketplace/files/skill/demo-skill`);
 	const text = await dl.text();
-	check("file download => 200 + content", dl.status === 200 && text === "print('hi')");
+	check(
+		"file download => 200 + content",
+		dl.status === 200 && text === "print('hi')",
+	);
 	check(
 		"file download sets attachment disposition",
 		(dl.headers.get("content-disposition") ?? "").includes("main.py"),
@@ -97,15 +126,30 @@ async function main() {
 	const toggle = new FormData();
 	toggle.set("type", "skill");
 	toggle.set("id", "demo-skill");
-	await fetch(`${BASE}/admin/resources/toggle`, { method: "POST", headers: { cookie }, body: toggle, redirect: "manual" });
-	const catalog2 = (await (await fetch(`${BASE}/marketplace/catalog.json`)).json()) as { entries: { id: string; type: string }[] };
-	check("after toggle off => not in catalog", !catalog2.entries.some((e) => e.type === "skill" && e.id === "demo-skill"));
+	await fetch(`${BASE}/admin/resources/toggle`, {
+		method: "POST",
+		headers: { cookie },
+		body: toggle,
+		redirect: "manual",
+	});
+	const catalog2 = (await (
+		await fetch(`${BASE}/marketplace/catalog.json`)
+	).json()) as { entries: { id: string; type: string }[] };
+	check(
+		"after toggle off => not in catalog",
+		!catalog2.entries.some((e) => e.type === "skill" && e.id === "demo-skill"),
+	);
 
 	// 5. delete => gone from admin list + download 404s
 	const del = new FormData();
 	del.set("type", "skill");
 	del.set("id", "demo-skill");
-	await fetch(`${BASE}/admin/resources/delete`, { method: "POST", headers: { cookie }, body: del, redirect: "manual" });
+	await fetch(`${BASE}/admin/resources/delete`, {
+		method: "POST",
+		headers: { cookie },
+		body: del,
+		redirect: "manual",
+	});
 	const dlAfter = await fetch(`${BASE}/marketplace/files/skill/demo-skill`);
 	check("after delete => file 404", dlAfter.status === 404);
 

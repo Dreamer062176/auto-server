@@ -1,223 +1,160 @@
 import { Hono } from "hono";
-import { findUserById } from "../db";
-import { fail, ok } from "../envelope";
-import { normalizeBearerToken, verifyAccessToken } from "../tokens";
+import { ok, fail } from "../envelope";
+import { authenticateAccess } from "../security";
+import {
+	credentials,
+	microUsd,
+	observe,
+	publicBinding,
+	personalModels,
+} from "../gateway";
+import { adminRequest, GatewayError } from "../newapi";
+import type { UserRow } from "../db";
 
-export const account = new Hono();
-
-/**
- * Consumed by sdk/packages/core/src/account/cline-account-service.ts.
- * Shape must match ClineAccountUser in core/src/account/types.ts:
- *   { id, email, displayName, photoUrl, createdAt, updatedAt, organizations }
- */
-account.get("/api/v1/users/me", async (c) => {
-	const token = normalizeBearerToken(c.req.header("authorization"));
-	if (!token) return fail(401, "unauthorized");
-	const claims = await verifyAccessToken(token);
-	if (!claims) return fail(401, "invalid_token");
-	const user = findUserById(claims.sub);
-	if (!user || user.status !== "active") return fail(401, "invalid_token");
+export const account = new Hono<{ Variables: { user: UserRow } }>();
+const authenticate: import("hono").MiddlewareHandler<{
+	Variables: { user: UserRow };
+}> = async (c, next) => {
+	const identity = await authenticateAccess(c.req.header("authorization"));
+	if (!identity) return fail(401, "invalid_token");
+	c.set("user", identity.user);
+	c.header("cache-control", "no-store");
+	const id = c.req.path.match(
+		/^\/api\/v1\/users\/([^/]+)\/(balance|usages|payments)$/,
+	)?.[1];
+	if (id && decodeURIComponent(id) !== identity.user.id)
+		return fail(403, "user_mismatch");
+	await next();
+};
+account.use("/api/v1/users/*", authenticate);
+account.use("/api/v1/gateway/*", authenticate);
+account.get("/api/v1/users/me", (c) => {
+	const u = c.get("user");
 	return ok({
-		id: user.id,
-		email: user.email,
-		displayName: user.name,
+		id: u.id,
+		email: u.email,
+		displayName: u.name,
 		photoUrl: "",
-		createdAt: user.created_at,
-		updatedAt: user.updated_at,
+		createdAt: u.created_at,
+		updatedAt: u.updated_at,
 		organizations: [],
 	});
 });
-
-/**
- * Model-gateway credentials for the logged-in user. The client reads this after
- * login and configures the OpenAI-compatible provider (base = new-api /v1,
- * apiKey = the admin-bound sk-... key). Returns bound:false when nothing is set.
- */
-account.get("/api/v1/gateway/credentials", async (c) => {
-	const token = normalizeBearerToken(c.req.header("authorization"));
-	if (!token) return fail(401, "unauthorized");
-	const claims = await verifyAccessToken(token);
-	if (!claims) return fail(401, "invalid_token");
-	const user = findUserById(claims.sub);
-	if (!user || user.status !== "active") return fail(401, "invalid_token");
-	const rawBase = (
-		user.newapi_base ||
-		process.env.NEWAPI_CLIENT_BASE_URL ||
-		process.env.NEWAPI_BASE_URL ||
-		""
-	)
-		.trim()
-		.replace(/\/+$/, "");
-	const apiKey = user.newapi_token?.trim() || "";
-	if (!apiKey || !rawBase) return ok({ bound: false, baseUrl: null, apiKey: null });
-	return ok({ bound: true, baseUrl: `${rawBase}/v1`, apiKey });
+account.get("/api/v1/gateway/credentials", async (c) =>
+	ok(await credentials(c.get("user").id)),
+);
+account.get("/api/v1/gateway/status", async (c) => {
+	const id = c.get("user").id;
+	if (publicBinding(id).remoteUserId) await observe(id);
+	return ok(publicBinding(id));
 });
-
-/**
- * Billing bridge to the new-api dashboard API — SERVER-SIDE ONLY.
- *
- * The Cline client never talks to new-api directly. It calls these auth-server
- * routes with its own bearer; we resolve the user, then use that user's
- * admin-bound new-api *access token* (系统访问令牌, scopes profile:read +
- * usage:read — NOT the sk- model key) to read the new-api backend and reshape
- * the answer into the Cline contract. The access token stays here and is never
- * returned to the client.
- *
- * Sources:
- *   /api/user/self -> data.quota (remaining, integer quota units)   [profile:read]
- *   /api/log/self  -> data.items[]: {model_name, quota, prompt_tokens,
- *                      completion_tokens, created_at, type, ...}      [usage:read]
- * new-api quota is an integer measured in 1/QUOTA_PER_UNIT USD (default 500000).
- * The Cline view formats every credit figure as `value / 1_000_000` with a "$"
- * prefix (formatCreditBalance), so the wire unit here is MICRO-DOLLARS
- * (1 USD = 1_000_000). On a missing token or upstream error we return 0 / an
- * empty list rather than failing, so the UI shows "$0.00" instead of logging out.
- */
-const BILLING_TIMEOUT_MS = Number(process.env.NEWAPI_BILLING_TIMEOUT_MS ?? 15_000);
-const QUOTA_PER_UNIT = Number(process.env.NEWAPI_QUOTA_PER_UNIT ?? 500_000) || 500_000;
-const USAGE_PAGE_SIZE = Number(process.env.NEWAPI_USAGE_PAGE_SIZE ?? 50) || 50;
-
-function quotaToMicroUsd(quota: number): number {
-	return Math.round((quota / QUOTA_PER_UNIT) * 1_000_000);
-}
-
-function gatewayBase(): string {
-	return (
-		process.env.NEWAPI_BASE_URL ??
-		process.env.NEWAPI_CLIENT_BASE_URL ??
-		""
-	)
-		.trim()
-		.replace(/\/+$/, "");
-}
-
-async function fetchSelfQuota(accessToken: string): Promise<number | null> {
-	const base = gatewayBase();
-	if (!base || !accessToken) return null;
-	const res = await fetch(`${base}/api/user/self`, {
-		headers: { authorization: `Bearer ${accessToken}` },
-		signal: AbortSignal.timeout(BILLING_TIMEOUT_MS),
-	});
-	if (!res.ok) return null;
-	const body = (await res.json()) as { success?: boolean; data?: { quota?: number } };
-	if (!body.success || typeof body.data?.quota !== "number") return null;
-	return body.data.quota;
-}
-
-interface NewApiLogRow {
-	id?: number;
-	type?: number;
-	model_name?: string;
-	quota?: number;
-	prompt_tokens?: number;
-	completion_tokens?: number;
-	created_at?: number;
-	channel_name?: string;
-	request_id?: string;
-}
-
-interface UsageItem {
-	aiInferenceProviderName: string;
-	aiModelName: string;
-	aiModelTypeName: string;
-	completionTokens: number;
-	costUsd: number;
-	createdAt: string;
-	creditsUsed: number;
-	generationId: string;
-	id: string;
-	metadata: { additionalProp1: string; additionalProp2: string; additionalProp3: string };
-	operation?: string;
-	organizationId: string;
-	promptTokens: number;
-	totalTokens: number;
-	userId: string;
-}
-
-async function fetchSelfUsages(accessToken: string, userId: string): Promise<UsageItem[]> {
-	const base = gatewayBase();
-	if (!base || !accessToken) return [];
-	const res = await fetch(`${base}/api/log/self?page=1&size=${USAGE_PAGE_SIZE}&type=2`, {
-		headers: { authorization: `Bearer ${accessToken}` },
-		signal: AbortSignal.timeout(BILLING_TIMEOUT_MS),
-	});
-	if (!res.ok) return [];
-	const body = (await res.json()) as { success?: boolean; data?: { items?: NewApiLogRow[] } };
-	if (!body.success) return [];
-	return (body.data?.items ?? [])
-		.filter((r) => r.type === 2) // consume rows only (LogTypeConsume)
-		.map((r) => {
-			const prompt = r.prompt_tokens ?? 0;
-			const completion = r.completion_tokens ?? 0;
-			return {
-				aiInferenceProviderName: r.channel_name || "new-api",
-				aiModelName: r.model_name || "unknown",
-				aiModelTypeName: "",
-				completionTokens: completion,
-				costUsd: (r.quota ?? 0) / QUOTA_PER_UNIT,
-				createdAt: new Date((r.created_at ?? 0) * 1000).toISOString(),
-				creditsUsed: quotaToMicroUsd(r.quota ?? 0),
-				generationId: r.request_id || String(r.id ?? ""),
-				id: String(r.id ?? ""),
-				metadata: { additionalProp1: "", additionalProp2: "", additionalProp3: "" },
-				operation: "chat",
-				organizationId: "",
-				promptTokens: prompt,
-				totalTokens: prompt + completion,
-				userId,
-			};
-		});
-}
-
+account.get("/api/v1/gateway/models", async (c) =>
+	ok({ data: await personalModels(c.get("user").id) }),
+);
 account.get("/api/v1/users/:userId/balance", async (c) => {
-	const token = normalizeBearerToken(c.req.header("authorization"));
-	if (!token) return fail(401, "unauthorized");
-	const claims = await verifyAccessToken(token);
-	if (!claims) return fail(401, "invalid_token");
-	const user = findUserById(claims.sub);
-	if (!user || user.status !== "active") return fail(401, "invalid_token");
-	const accessToken = user.newapi_access_token?.trim() || "";
-	let balance = 0;
-	if (accessToken) {
-		try {
-			const quota = await fetchSelfQuota(accessToken);
-			if (quota !== null) balance = quotaToMicroUsd(quota);
-		} catch (err) {
-			console.error("[auth-server] balance fetch failed:", err);
-		}
-	}
-	return ok({ balance, userId: user.id });
+	const remote = await observe(c.get("user").id);
+	return ok({
+		balance: microUsd(remote.quota),
+		userId: c.get("user").id,
+		quota: remote.quota,
+		asOf: new Date().toISOString(),
+	});
 });
-
 account.get("/api/v1/users/:userId/usages", async (c) => {
-	const token = normalizeBearerToken(c.req.header("authorization"));
-	if (!token) return fail(401, "unauthorized");
-	const claims = await verifyAccessToken(token);
-	if (!claims) return fail(401, "invalid_token");
-	const user = findUserById(claims.sub);
-	if (!user || user.status !== "active") return fail(401, "invalid_token");
-	const accessToken = user.newapi_access_token?.trim() || "";
-	let items: UsageItem[] = [];
-	if (accessToken) {
-		try {
-			items = await fetchSelfUsages(accessToken, user.id);
-		} catch (err) {
-			console.error("[auth-server] usages fetch failed:", err);
+	const remote = await observe(c.get("user").id);
+	const page = Number(c.req.query("page") ?? 1),
+		size = Number(c.req.query("size") ?? 50);
+	if (
+		!Number.isSafeInteger(page) ||
+		page < 1 ||
+		page > 1000000 ||
+		!Number.isSafeInteger(size) ||
+		size < 1 ||
+		size > 100
+	)
+		return fail(400, "invalid_pagination");
+	const query = new URLSearchParams({
+		username: remote.username,
+		type: "2",
+		p: String(page),
+		page_size: String(size),
+	});
+	for (const name of ["start_timestamp", "end_timestamp"]) {
+		const value = c.req.query(name);
+		if (value !== undefined) {
+			if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+				return fail(400, "invalid_time_range");
+			query.set(name, value);
 		}
 	}
-	return ok({ items, total: items.length });
+	if (
+		query.has("start_timestamp") &&
+		query.has("end_timestamp") &&
+		Number(query.get("start_timestamp")) > Number(query.get("end_timestamp"))
+	)
+		return fail(400, "invalid_time_range");
+	const model = c.req.query("model_name");
+	if (model) query.set("model_name", model.slice(0, 200));
+	const result = await adminRequest<{
+		items: Record<string, unknown>[];
+		total: number;
+	}>(`/api/log/?${query}`);
+	if (
+		!Array.isArray(result?.items) ||
+		!Number.isSafeInteger(result.total) ||
+		result.total < 0
+	)
+		throw new GatewayError("gateway_invalid_response");
+	const items = result.items.map((r) => {
+		if (
+			r.user_id !== remote.id ||
+			r.username !== remote.username ||
+			r.type !== 2
+		)
+			throw new GatewayError("gateway_log_user_mismatch");
+		const quota = Number(r.quota),
+			prompt = Number(r.prompt_tokens),
+			completion = Number(r.completion_tokens),
+			timestamp = Number(r.created_at);
+		if (
+			![quota, prompt, completion, timestamp, prompt + completion].every(
+				Number.isSafeInteger,
+			) ||
+			prompt < 0 ||
+			completion < 0 ||
+			timestamp < 0 ||
+			timestamp > 8640000000000
+		)
+			throw new GatewayError("gateway_invalid_usage");
+		const credits = microUsd(quota);
+		return {
+			id: String(r.id),
+			generationId: String(r.request_id || r.id),
+			userId: c.get("user").id,
+			organizationId: "",
+			aiInferenceProviderName: "new-api",
+			aiModelName: String(r.model_name ?? ""),
+			aiModelTypeName: "",
+			promptTokens: prompt,
+			completionTokens: completion,
+			totalTokens: prompt + completion,
+			creditsUsed: credits,
+			costUsd: credits / 1000000,
+			createdAt: new Date(timestamp * 1000).toISOString(),
+			operation: "chat",
+			metadata: {},
+		};
+	});
+	return ok({
+		items,
+		total: result.total,
+		page,
+		size,
+		asOf: new Date().toISOString(),
+	});
 });
-
-/**
- * Stub endpoints for account UI sections that are not implemented yet.
- * The client treats {success:true,data:null} as "no data" without logging out.
- */
-const nullData = (c: { json: (body: unknown) => Response }) =>
-	c.json({ success: true, data: null });
-
-account.get("/api/v1/users/me/plan", nullData);
-account.get("/api/v1/users/me/remote-config", nullData);
-account.get("/api/v1/users/me/featurebase-token", nullData);
-account.get("/api/v1/users/:userId/payments", (c) =>
-	c.json({ success: true, data: { items: [], total: 0 } }),
+for (const endpoint of ["plan", "remote-config", "featurebase-token"])
+	account.get(`/api/v1/users/me/${endpoint}`, () => ok(null));
+account.get("/api/v1/users/:userId/payments", () =>
+	ok({ paymentTransactions: [], items: [], total: 0, available: false }),
 );

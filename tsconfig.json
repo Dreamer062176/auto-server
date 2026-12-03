@@ -9,7 +9,8 @@
 		"skipLibCheck": true,
 		"noEmit": true,
 		"isolatedModules": true,
+		"moduleDetection": "force",
 		"verbatimModuleSyntax": true
 	},
-	"include": ["src", "scripts"]
+	"include": ["src", "scripts", "tests"]
 }
