@@ -224,7 +224,7 @@ pages.get("/gateway/onboarding", (c) => {
 	return c.html(
 		layout(
 			"网关账号初始化",
-			`<h1>网关账号初始化</h1><p class="sub">状态：${esc(binding.state)}</p><p>网关用户名：<code>${esc(binding.username ?? "尚未开通")}</code></p>${password ? `<p>初始密码仅显示本次，请妥善交付本人并在 new-api 完成改密及模型密钥创建</p><p><code>${esc(password)}</code></p>` : "<p>未显示初始密码时，请联系管理员在 new-api 完成初始化或密码重置</p>"}<p>个人模型密钥绑定后即可使用模型</p><a class="btn primary" href="${esc(safeNext(c.req.query("next")))}">继续</a>`,
+			`<h1>网关账号初始化</h1><p class="sub">状态：${esc(binding.state)}</p><div class="cred-label">网关用户名</div><div class="cred-row"><code id="ob-user" class="cred-code">${esc(binding.username ?? "尚未开通")}</code>${binding.username ? `<button class="btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('ob-user').textContent).then(()=>{this.textContent='已复制';setTimeout(()=>this.textContent='复制',1500)})">复制</button>` : ""}</div>${password ? `<div class="cred-label">初始密码（仅显示本次，请妥善保存并在 new-api 完成改密及模型密钥创建）</div><div class="cred-row"><code id="ob-pass" class="cred-code">${esc(password)}</code><button class="btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('ob-pass').textContent).then(()=>{this.textContent='已复制';setTimeout(()=>this.textContent='复制',1500)})">复制</button></div>` : `<p class="sub">未显示初始密码时，请联系管理员在 new-api 完成初始化或密码重置</p>`}<p class="sub" style="margin-top:12px;">个人模型密钥绑定后即可使用模型</p><a class="btn primary" style="display:block;text-align:center;margin-top:16px;padding:10px;" href="${esc(safeNext(c.req.query("next")))}">继续</a>`,
 		),
 	);
 });
