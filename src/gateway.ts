@@ -28,6 +28,7 @@ import {
 	modelList,
 	remoteToken,
 	remoteUser,
+	updateTokenModels,
 	revealTokenKey,
 	setTokenStatus,
 	topUpToken,
@@ -211,21 +212,103 @@ export async function bindGateway(
 	);
 	return publicBinding(userId);
 }
+/**
+ * Manually set, replace, or clear a user's personal model API key (sk-...).
+ * Validates the key against New API /v1/models before saving, encrypts it at
+ * rest, and bumps the binding version so clients immediately pick up the change.
+ */
+export async function setManualGatewayKey(
+	userId: string,
+	actor: string,
+	input: { apiKey: string; tokenId?: number | null },
+) {
+	const existing = bindingFor(userId);
+	if (
+		db
+			.query(
+				"SELECT id FROM gateway_operations WHERE user_id=? AND lease_until>?",
+			)
+			.get(userId, Date.now())
+	)
+		throw new GatewayError("gateway_operation_in_progress", 409);
+
+	const key = input.apiKey.trim();
+	if (!key) {
+		updateBinding(userId, {
+			key_cipher: null,
+			confirmed_by: null,
+			confirmed_at: null,
+			version: existing.version + 1,
+			state: "awaiting_key",
+		});
+		invalidateUserCache(userId);
+		audit(actor, userId, "gateway.key_manual", "key_cleared");
+		return publicBinding(userId);
+	}
+
+	if (!key.startsWith("sk-") || key.length > 512) {
+		throw new GatewayError("invalid_api_key", 400);
+	}
+
+	// Verify the key works against New API before saving.
+	await modelList(key);
+
+	let nextTokenId = existing.token_id;
+	let nextTokenName = existing.token_name;
+	let nextObservedStatus = existing.observed_status ?? 1;
+	if (input.tokenId !== undefined && input.tokenId !== null) {
+		if (!Number.isSafeInteger(input.tokenId) || input.tokenId < 1) {
+			throw new GatewayError("invalid_token_id", 400);
+		}
+		if (gatewayConfigured()) {
+			const token = await remoteToken(input.tokenId);
+			nextTokenId = token.id;
+			nextTokenName = token.name;
+			nextObservedStatus = token.status;
+		} else {
+			nextTokenId = input.tokenId;
+		}
+	}
+
+	db.transaction(() => {
+		if (
+			nextTokenId &&
+			db
+				.query(
+					"SELECT user_id FROM gateway_bindings WHERE token_id=? AND user_id<>?",
+				)
+				.get(nextTokenId, userId)
+		) {
+			throw new GatewayError("gateway_token_already_linked", 409);
+		}
+		updateBinding(userId, {
+			token_id: nextTokenId,
+			token_name: nextTokenName,
+			key_cipher: seal(key, userId),
+			confirmed_by: actor,
+			confirmed_at: nowIso(),
+			version: existing.version + 1,
+			state: "ready",
+			migration_note: null,
+			observed_status: nextObservedStatus,
+			observed_at: nowIso(),
+		});
+	})();
+	invalidateUserCache(userId);
+	audit(actor, userId, "gateway.key_manual", "key_updated");
+	return publicBinding(userId);
+}
+
 export async function credentials(userId: string) {
 	const b = bindingFor(userId);
-	if (
-		b.state !== "ready" ||
-		!b.key_cipher ||
-		!b.confirmed_at ||
-		(!b.token_id && !b.remote_id)
-	)
+	if (b.state !== "ready" || !b.key_cipher || !b.confirmed_at)
 		return {
 			bound: false,
 			baseUrl: null,
 			apiKey: null,
 			...publicBinding(userId),
 		};
-	if ((await observe(userId)).status !== 1)
+	if ((b.token_id || b.remote_id) && (await observe(userId)).status !== 1)
 		throw new GatewayError("gateway_user_disabled", 409);
 	// Both branches carry the same binding state fields so clients never
 	// have to special-case the ready shape (state/configured/migrationNote).
@@ -390,6 +473,41 @@ export async function topUpKey(
 	});
 	audit(actor, userId, "gateway.topup", "succeeded");
 	return { tokenId: token.id, quota: token.remain_quota };
+}
+/**
+ * Configure per-user model allow-list on the user's New API token.
+ * Passing an empty list disables model restrictions (all gateway models allowed).
+ */
+export async function updateUserModelLimits(
+	userId: string,
+	actor: string,
+	models: string[],
+) {
+	const b = bindingFor(userId);
+	if (!b.token_id) throw new GatewayError("gateway_token_not_linked", 409);
+	const token = await updateTokenModels(b.token_id, models);
+	invalidateUserCache(userId);
+	updateBinding(userId, {
+		version: b.version + 1,
+		observed_status: token.status,
+		observed_at: nowIso(),
+	});
+	audit(
+		actor,
+		userId,
+		"gateway.model_limits",
+		token.model_limits_enabled ? "restricted" : "unrestricted",
+	);
+	return {
+		tokenId: token.id,
+		modelLimitsEnabled: token.model_limits_enabled,
+		modelLimits: token.model_limits
+			? token.model_limits
+					.split(",")
+					.map((m) => m.trim())
+					.filter(Boolean)
+			: [],
+	};
 }
 export async function provision(userId: string, actor: string) {
 	bindingFor(userId);

@@ -79,7 +79,9 @@ async function main() {
 	);
 
 	// 2. catalog.json must expose the entry with exact client shape
-	const catalog = await fetch(`${BASE}/marketplace/catalog.json`);
+	const catalog = await fetch(`${BASE}/marketplace/catalog.json`, {
+		headers: { cookie },
+	});
 	const cj = (await catalog.json()) as {
 		entries: {
 			id: string;
@@ -111,7 +113,9 @@ async function main() {
 	);
 
 	// 3. uploaded file download
-	const dl = await fetch(`${BASE}/marketplace/files/skill/demo-skill`);
+	const dl = await fetch(`${BASE}/marketplace/files/skill/demo-skill`, {
+		headers: { cookie },
+	});
 	const text = await dl.text();
 	check(
 		"file download => 200 + content",
@@ -133,7 +137,7 @@ async function main() {
 		redirect: "manual",
 	});
 	const catalog2 = (await (
-		await fetch(`${BASE}/marketplace/catalog.json`)
+		await fetch(`${BASE}/marketplace/catalog.json`, { headers: { cookie } })
 	).json()) as { entries: { id: string; type: string }[] };
 	check(
 		"after toggle off => not in catalog",
@@ -150,7 +154,9 @@ async function main() {
 		body: del,
 		redirect: "manual",
 	});
-	const dlAfter = await fetch(`${BASE}/marketplace/files/skill/demo-skill`);
+	const dlAfter = await fetch(`${BASE}/marketplace/files/skill/demo-skill`, {
+		headers: { cookie },
+	});
 	check("after delete => file 404", dlAfter.status === 404);
 
 	console.log(`\n[verify-resources] ${passed} passed, ${failed} failed`);

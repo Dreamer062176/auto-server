@@ -399,7 +399,10 @@ describe("admin interface contracts", () => {
 		const stale = store.createWebSession(admin.id);
 		store.db
 			.query("UPDATE sessions SET expires_at=? WHERE id=?")
-			.run(Date.now() + store.WEB_SESSION_TTL_MS - 16 * 60 * 1000, stale);
+			.run(
+				Date.now() + store.WEB_SESSION_TTL_MS - 16 * 60 * 1000,
+				store.hashToken(stale),
+			);
 		const r = await call(
 			`/admin/users/${other.id}/password?format=json`,
 			"POST",
@@ -848,7 +851,7 @@ describe("per-key wallet control layer", () => {
 		expect(store.findWebSession(adminCookie.slice(4))).toBeNull();
 		store.setUserRole(admin.id, "admin");
 	});
-	test("resource unpublishing disables existing downloads and includes version", async () => {
+	test("resource unpublishing disables existing downloads, requires auth, and includes version", async () => {
 		await Bun.write(join(dir, "resources", "demo.txt"), "demo");
 		store.upsertResource({
 			type: "skill",
@@ -859,18 +862,157 @@ describe("per-key wallet control layer", () => {
 			filePath: "demo.txt",
 			enabled: true,
 		});
-		expect(
-			(await call("/marketplace/catalog.json")).json.entries[0].version,
-		).toBe("1.2.3");
+		// Anonymous requests are rejected with 401.
+		expect((await call("/marketplace/catalog.json")).status).toBe(401);
 		expect(
 			(await app.request("http://localhost/marketplace/files/skill/demo"))
 				.status,
+		).toBe(401);
+
+		const pair = await oauth(user.id);
+		const authHeaders = { authorization: `Bearer ${pair.accessToken}` };
+		expect(
+			(await call("/marketplace/catalog.json", "GET", undefined, authHeaders))
+				.json.entries[0].version,
+		).toBe("1.2.3");
+		expect(
+			(
+				await app.request("http://localhost/marketplace/files/skill/demo", {
+					headers: authHeaders,
+				})
+			).status,
 		).toBe(200);
 		store.setResourceEnabled("skill", "demo", false);
 		expect(
-			(await app.request("http://localhost/marketplace/files/skill/demo"))
-				.status,
+			(
+				await app.request("http://localhost/marketplace/files/skill/demo", {
+					headers: authHeaders,
+				})
+			).status,
 		).toBe(404);
+	});
+	test("manual API key configuration sets, replaces, and clears a user's key", async () => {
+		const freshAdminHeaders = {
+			cookie: `sid=${store.createWebSession(admin.id)}`,
+			origin: "http://localhost",
+		};
+		const manualUser = store.createUser(
+			"manual@example.com",
+			await Bun.password.hash("manual-pass-123"),
+			"Manual User",
+		);
+		const manualKey = "sk-manual-key-v1";
+		keys.set(manualKey, 888);
+		const setRes = await call(
+			`/admin/users/${manualUser.id}/key?format=json`,
+			"POST",
+			{ api_key: manualKey },
+			freshAdminHeaders,
+		);
+		expect(setRes.status).toBe(200);
+		expect(setRes.json.data.state).toBe("ready");
+		expect(setRes.json.data.hasKey).toBe(true);
+
+		const pair = await oauth(manualUser.id);
+		const credRes = await call("/api/v1/gateway/credentials", "GET", undefined, {
+			authorization: `Bearer ${pair.accessToken}`,
+		});
+		expect(credRes.status).toBe(200);
+		expect(credRes.json.data.bound).toBe(true);
+		expect(credRes.json.data.apiKey).toBe(manualKey);
+
+		const clearRes = await call(
+			`/admin/users/${manualUser.id}/key?format=json`,
+			"POST",
+			{ api_key: "" },
+			freshAdminHeaders,
+		);
+		expect(clearRes.status).toBe(200);
+		expect(clearRes.json.data.hasKey).toBe(false);
+		expect(clearRes.json.data.state).toBe("awaiting_key");
+	});
+	test("model allow-list updates token model_limits and hashes stored session/refresh tokens", async () => {
+		const freshAdminHeaders = {
+			cookie: `sid=${store.createWebSession(admin.id)}`,
+			origin: "http://localhost",
+		};
+		const setModels = await call(
+			`/admin/users/${user.id}/models?format=json`,
+			"POST",
+			{ models: "deepseek-chat\nclaude-sonnet-4-5" },
+			freshAdminHeaders,
+		);
+		expect(setModels.status).toBe(200);
+		expect(setModels.json.data.modelLimitsEnabled).toBe(true);
+		expect(setModels.json.data.modelLimits).toEqual([
+			"deepseek-chat",
+			"claude-sonnet-4-5",
+		]);
+		expect(tokens.get(tokenId)!.model_limits_enabled).toBe(true);
+		expect(tokens.get(tokenId)!.model_limits).toBe(
+			"deepseek-chat,claude-sonnet-4-5",
+		);
+
+		const clearModels = await call(
+			`/admin/users/${user.id}/models?format=json`,
+			"POST",
+			{ models: "" },
+			freshAdminHeaders,
+		);
+		expect(clearModels.status).toBe(200);
+		expect(clearModels.json.data.modelLimitsEnabled).toBe(false);
+		expect(clearModels.json.data.modelLimits).toEqual([]);
+
+		// Verify refresh tokens and web sessions are stored hashed, never plaintext.
+		const rawSid = store.createWebSession(user.id);
+		const sidRows = store.db
+			.query("SELECT id FROM sessions WHERE id=?")
+			.all(rawSid);
+		expect(sidRows).toHaveLength(0);
+		expect(store.findWebSession(rawSid)?.user_id).toBe(user.id);
+
+		const pair = await oauth(user.id);
+		const rtRows = store.db
+			.query("SELECT token FROM refresh_tokens WHERE token=?")
+			.all(pair.refreshToken);
+		expect(rtRows).toHaveLength(0);
+		expect(store.findRefreshToken(pair.refreshToken)?.user_id).toBe(user.id);
+	});
+	test("OAuth PKCE S256 enforces code_verifier on token exchange", async () => {
+		const { createHash } = await import("node:crypto");
+		const verifier = "a".repeat(48);
+		const challenge = createHash("sha256")
+			.update(verifier)
+			.digest("base64url");
+		const uri = "http://127.0.0.1:48801/auth";
+		const sid = store.createWebSession(user.id);
+		const authRes = await app.request(
+			`http://localhost/api/v1/auth/authorize?redirect_uri=${encodeURIComponent(uri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=xyz`,
+			{ headers: { cookie: `sid=${sid}` } },
+		);
+		expect(authRes.status).toBe(302);
+		const redirected = new URL(authRes.headers.get("location")!);
+		const code = redirected.searchParams.get("code")!;
+		expect(redirected.searchParams.get("state")).toBe("xyz");
+
+		// Missing or wrong verifier is rejected without burning the code.
+		const bad = await call("/api/v1/auth/token", "POST", {
+			grant_type: "authorization_code",
+			code,
+			redirect_uri: uri,
+			code_verifier: "b".repeat(48),
+		});
+		expect(bad.status).toBe(400);
+
+		// Matching verifier succeeds.
+		const good = await call("/api/v1/auth/token", "POST", {
+			grant_type: "authorization_code",
+			code,
+			redirect_uri: uri,
+			code_verifier: verifier,
+		});
+		expect(good.status).toBe(200);
+		expect(good.json.data.accessToken).toBeTruthy();
 	});
 	test("parallel refresh has one winner and revokes the reused session", async () => {
 		const pair = await oauth(user.id);

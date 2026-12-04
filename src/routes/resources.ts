@@ -1,12 +1,32 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { Hono } from "hono";
-import { findResource, listResources, type ResourceRow } from "../db";
+import { getCookie } from "hono/cookie";
+import {
+	findResource,
+	findUserById,
+	findWebSession,
+	listResources,
+	type ResourceRow,
+} from "../db";
 import { fail } from "../envelope";
+import { authenticateAccess } from "../security";
 
 export const resources = new Hono();
 
 const RESOURCES_DIR = process.env.RESOURCES_DIR ?? "resources-store";
+
+async function requireMarketplaceAuth(c: any, next: any) {
+	const identity = await authenticateAccess(c.req.header("authorization"));
+	if (identity) return next();
+	const sid = getCookie(c, "sid");
+	const session = sid ? findWebSession(sid) : null;
+	const webUser = session ? findUserById(session.user_id) : null;
+	if (webUser && webUser.status === "active") return next();
+	return fail(401, "unauthorized", "authentication required");
+}
+
+resources.use("/marketplace/*", requireMarketplaceAuth);
 
 /**
  * Catalog shape consumed by apps/examples/desktop-app/sidecar/marketplace.ts:
@@ -63,7 +83,11 @@ resources.get("/marketplace/files/:type/:id", (c) => {
 	const r = findResource(c.req.param("type"), c.req.param("id"));
 	if (!r || !r.enabled || !r.file_path)
 		return fail(404, "not_found", "file not available");
-	const abs = join(RESOURCES_DIR, r.file_path);
+	const root = resolve(RESOURCES_DIR);
+	const abs = resolve(join(root, r.file_path));
+	if (!abs.startsWith(`${root}${sep}`)) {
+		return fail(403, "forbidden", "invalid resource path");
+	}
 	const file = Bun.file(abs);
 	if (!existsSync(abs)) return fail(404, "not_found", "file missing on disk");
 	const safeName = (r.file_name ?? `${r.id}`).replace(/["\\\r\n]/g, "_");

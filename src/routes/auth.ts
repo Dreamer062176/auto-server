@@ -11,6 +11,7 @@ import {
 	findRefreshToken,
 	findUserById,
 	findWebSession,
+	hashToken,
 	REFRESH_TTL_MS,
 	revokeSessionRefreshTokens,
 } from "../db";
@@ -70,8 +71,21 @@ auth.get("/api/v1/auth/authorize", (c) => {
 		);
 	const user = findUserById(session.user_id);
 	if (!user || user.status !== "active") return fail(401, "invalid_grant");
+	const codeChallenge = c.req.query("code_challenge")?.trim();
+	const codeChallengeMethod = c.req.query("code_challenge_method")?.trim();
+	let pkce: { challenge: string; method: "S256" } | undefined;
+	if (codeChallenge || codeChallengeMethod) {
+		if (
+			codeChallengeMethod !== "S256" ||
+			!codeChallenge ||
+			!/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge)
+		) {
+			return fail(400, "invalid_request", "invalid PKCE parameters");
+		}
+		pkce = { challenge: codeChallenge, method: "S256" };
+	}
 	const target = new URL(uri);
-	target.searchParams.set("code", createAuthCode(user.id, uri));
+	target.searchParams.set("code", createAuthCode(user.id, uri, pkce));
 	const state = c.req.query("state");
 	if (state) target.searchParams.set("state", state);
 	return c.redirect(target.href);
@@ -84,7 +98,9 @@ auth.post("/api/v1/auth/token", async (c) => {
 		typeof body.redirect_uri !== "string"
 	)
 		return fail(400, "invalid_request");
-	const row = consumeAuthCode(body.code, body.redirect_uri);
+	const codeVerifier =
+		typeof body.code_verifier === "string" ? body.code_verifier : undefined;
+	const row = consumeAuthCode(body.code, body.redirect_uri, codeVerifier);
 	if (!row) return fail(400, "invalid_grant");
 	const user = findUserById(row.user_id);
 	if (!user || user.status !== "active") return fail(400, "invalid_grant");
@@ -128,12 +144,12 @@ auth.post("/api/v1/auth/refresh", async (c) => {
 			.query(
 				"UPDATE refresh_tokens SET revoked=1 WHERE token=? AND revoked=0 AND expires_at>?",
 			)
-			.run(token, Date.now());
+			.run(row.token, Date.now());
 		if (changed.changes !== 1) return null;
 		const next = createRefreshToken(user.id, row.session_id);
 		db.query("UPDATE refresh_tokens SET replaced_by=? WHERE token=?").run(
-			next,
-			token,
+			hashToken(next),
+			row.token,
 		);
 		db.query("UPDATE oauth_sessions SET expires_at=? WHERE id=?").run(
 			Date.now() + REFRESH_TTL_MS,

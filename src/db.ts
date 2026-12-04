@@ -1,11 +1,25 @@
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+
+export function hashToken(raw: string): string {
+	return `sha256:${createHash("sha256").update(raw).digest("hex")}`;
+}
+
+function pkceS256Matches(verifier: string, challenge: string): boolean {
+	if (verifier.length < 43 || verifier.length > 128) return false;
+	const computed = createHash("sha256").update(verifier).digest("base64url");
+	const a = Buffer.from(computed);
+	const b = Buffer.from(challenge);
+	return a.length === b.length && timingSafeEqual(a, b);
+}
 
 const DB_PATH = process.env.DB_PATH ?? "auth.db";
 
 export const db = new Database(DB_PATH, { create: true });
 
 db.run("PRAGMA journal_mode = WAL;");
+db.run("PRAGMA synchronous = NORMAL;");
+db.run("PRAGMA busy_timeout = 5000;");
 db.run("PRAGMA foreign_keys = ON;");
 
 db.run(`
@@ -80,6 +94,16 @@ for (const stmt of [
 	}[];
 	if (!columns.some((c) => c.name === column)) db.run(stmt);
 }
+for (const stmt of [
+	`ALTER TABLE auth_codes ADD COLUMN code_challenge TEXT`,
+	`ALTER TABLE auth_codes ADD COLUMN code_challenge_method TEXT`,
+]) {
+	const column = stmt.match(/ADD COLUMN (\w+)/)![1];
+	const columns = db.query("PRAGMA table_info(auth_codes)").all() as {
+		name: string;
+	}[];
+	if (!columns.some((c) => c.name === column)) db.run(stmt);
+}
 
 db.run(`CREATE TABLE IF NOT EXISTS oauth_sessions (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -114,6 +138,8 @@ export interface AuthCodeRow {
 	redirect_uri: string;
 	expires_at: number;
 	used: number;
+	code_challenge?: string | null;
+	code_challenge_method?: string | null;
 }
 
 export interface RefreshTokenRow {
@@ -302,20 +328,32 @@ export function disableUserAndRevokeSessions(id: string): void {
 	})();
 }
 
-// ---------- auth codes (one-time, 60s TTL, bound to redirect_uri) ----------
+// ---------- auth codes (one-time, 60s TTL, bound to redirect_uri & optional PKCE) ----------
 
-export function createAuthCode(userId: string, redirectUri: string): string {
+export function createAuthCode(
+	userId: string,
+	redirectUri: string,
+	pkce?: { challenge: string; method: "S256" },
+): string {
 	const code = randomToken(24);
 	db.prepare(
-		`INSERT INTO auth_codes (code, user_id, redirect_uri, expires_at) VALUES (?, ?, ?, ?)`,
-	).run(code, userId, redirectUri, Date.now() + CODE_TTL_MS);
+		`INSERT INTO auth_codes (code, user_id, redirect_uri, expires_at, code_challenge, code_challenge_method) VALUES (?, ?, ?, ?, ?, ?)`,
+	).run(
+		code,
+		userId,
+		redirectUri,
+		Date.now() + CODE_TTL_MS,
+		pkce?.challenge ?? null,
+		pkce?.method ?? null,
+	);
 	return code;
 }
 
-/** Returns the code row only when valid+unused+matching redirect_uri; marks it used atomically. */
+/** Returns the code row only when valid+unused+matching redirect_uri+PKCE; marks it used atomically. */
 export function consumeAuthCode(
 	code: string,
 	redirectUri: string | undefined,
+	codeVerifier?: string,
 ): AuthCodeRow | null {
 	const row = db
 		.prepare(`SELECT * FROM auth_codes WHERE code = ? AND used = 0`)
@@ -323,6 +361,15 @@ export function consumeAuthCode(
 	if (!row) return null;
 	if (row.expires_at <= Date.now()) return null;
 	if (row.redirect_uri !== redirectUri) return null;
+	if (row.code_challenge) {
+		if (
+			row.code_challenge_method !== "S256" ||
+			typeof codeVerifier !== "string" ||
+			!pkceS256Matches(codeVerifier, row.code_challenge)
+		) {
+			return null;
+		}
+	}
 	const result = db
 		.prepare(
 			`UPDATE auth_codes SET used = 1 WHERE code = ? AND used=0 AND expires_at>?`,
@@ -332,28 +379,42 @@ export function consumeAuthCode(
 	return row;
 }
 
-// ---------- refresh tokens (rotating, with reuse detection) ----------
+// ---------- refresh tokens (rotating, hashed at rest, with reuse detection) ----------
 
 export function createRefreshToken(userId: string, sessionId: string): string {
 	const token = randomToken(32);
 	db.prepare(
 		`INSERT INTO refresh_tokens (token, user_id, session_id, expires_at) VALUES (?, ?, ?, ?)`,
-	).run(token, userId, sessionId, Date.now() + REFRESH_TTL_MS);
+	).run(hashToken(token), userId, sessionId, Date.now() + REFRESH_TTL_MS);
 	return token;
 }
 
 export function findRefreshToken(token: string): RefreshTokenRow | null {
+	const hashed = hashToken(token);
 	return (
 		(db
 			.prepare(`SELECT * FROM refresh_tokens WHERE token = ?`)
-			.get(token) as RefreshTokenRow | null) ?? null
+			.get(hashed) as RefreshTokenRow | null) ??
+		(db
+			.prepare(`SELECT * FROM refresh_tokens WHERE token = ?`)
+			.get(token) as RefreshTokenRow | null) ??
+		null
 	);
 }
 
 export function rotateRefreshToken(oldToken: string, newToken: string): void {
-	db.prepare(
-		`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`,
-	).run(newToken, oldToken);
+	const oldHashed = hashToken(oldToken);
+	const newHashed = hashToken(newToken);
+	const res = db
+		.prepare(
+			`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`,
+		)
+		.run(newHashed, oldHashed);
+	if (res.changes === 0) {
+		db.prepare(
+			`UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE token = ?`,
+		).run(newHashed, oldToken);
+	}
 }
 
 /** Reuse of a revoked token is a theft signal: kill the whole session chain. */
@@ -370,30 +431,38 @@ export function revokeSessionRefreshTokens(
 	).run(userId, sessionId);
 }
 
-// ---------- web cookie sessions ----------
+// ---------- web cookie sessions (hashed at rest) ----------
 
 export function createWebSession(userId: string): string {
 	const id = randomToken(24);
 	db.prepare(
 		`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
-	).run(id, userId, Date.now() + WEB_SESSION_TTL_MS);
+	).run(hashToken(id), userId, Date.now() + WEB_SESSION_TTL_MS);
 	return id;
 }
 
 export function findWebSession(id: string): SessionRow | null {
-	const row = db
-		.prepare(`SELECT * FROM sessions WHERE id = ?`)
-		.get(id) as SessionRow | null;
+	const hashed = hashToken(id);
+	const row =
+		(db
+			.prepare(`SELECT * FROM sessions WHERE id = ?`)
+			.get(hashed) as SessionRow | null) ??
+		(db
+			.prepare(`SELECT * FROM sessions WHERE id = ?`)
+			.get(id) as SessionRow | null);
 	if (!row) return null;
 	if (row.expires_at < Date.now()) {
-		db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+		db.prepare(`DELETE FROM sessions WHERE id = ?`).run(row.id);
 		return null;
 	}
 	return row;
 }
 
 export function deleteWebSession(id: string): void {
-	db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+	db.prepare(`DELETE FROM sessions WHERE id = ? OR id = ?`).run(
+		hashToken(id),
+		id,
+	);
 }
 
 // ---------- resources (skills / mcp / plugin catalog) ----------

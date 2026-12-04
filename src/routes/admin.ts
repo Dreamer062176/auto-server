@@ -41,7 +41,9 @@ import {
 	provision,
 	publicBinding,
 	runOperation,
+	setManualGatewayKey,
 	topUpKey,
+	updateUserModelLimits,
 	userOperations,
 } from "../gateway";
 import { GatewayError } from "../newapi";
@@ -145,6 +147,8 @@ function auditActionLabel(action: string) {
 		"user.role": "修改管理角色",
 		"user.delete": "删除本地账号",
 		"gateway.bind": "关联模型账号",
+		"gateway.key_manual": "手动配置模型密钥",
+		"gateway.model_limits": "更新模型白名单",
 		"gateway.provision": "开通网关账号",
 		"gateway.disable": "停用网关",
 		"gateway.enable": "恢复网关",
@@ -430,6 +434,34 @@ admin.get("/admin/users/:id/gateway", (c) => {
 		),
 	);
 });
+admin.post("/admin/users/:id/key", async (c) => {
+	const me = currentAdmin(c)!;
+	const user = findUserById(c.req.param("id"));
+	if (!user) return fail(404, "not_found");
+	const form = await readForm(c);
+	const apiKey = String(form.get("api_key") ?? form.get("token") ?? "").trim();
+	const rawTokenId = String(form.get("token_id") ?? "").trim();
+	const tokenId = rawTokenId ? Number(rawTokenId) : undefined;
+	try {
+		const result = await setManualGatewayKey(user.id, me.id, {
+			apiKey,
+			tokenId,
+		});
+		if (wantsJson(c)) return ok(result);
+		const msg = apiKey ? "个人 API Key 已验证并保存" : "已解除个人 API Key 绑定";
+		return c.redirect(
+			`/admin/users/${encodeURIComponent(user.id)}/gateway?msg=${encodeURIComponent(msg)}`,
+		);
+	} catch (e) {
+		if (e instanceof GatewayError) {
+			if (wantsJson(c)) return fail(e.status, e.code);
+			return c.redirect(
+				`/admin/users/${encodeURIComponent(user.id)}/gateway?error=${encodeURIComponent(errorLabel(e.code))}`,
+			);
+		}
+		throw e;
+	}
+});
 admin.post("/admin/users/:id/gateway", async (c) => {
 	const user = findUserById(c.req.param("id"));
 	if (!user) return fail(404, "not_found");
@@ -455,6 +487,43 @@ admin.post("/admin/users/:id/provision", async (c) => {
 	return c.redirect(
 		`/admin/gateway/operations/${encodeURIComponent(result.operation.id)}`,
 	);
+});
+admin.post("/admin/users/:id/models", async (c) => {
+	const me = currentAdmin(c)!;
+	const id = c.req.param("id");
+	if (!findUserById(id)) return fail(404, "not_found");
+	const form = await readForm(c);
+	const raw = String(form.get("models") ?? "");
+	const models = raw
+		.split(/[\r\n,]+/)
+		.map((m) => m.trim())
+		.filter(Boolean);
+	try {
+		const result = await updateUserModelLimits(id, me.id, models);
+		if (wantsJson(c))
+			return ok({
+				...result,
+				message:
+					result.modelLimits.length > 0
+						? `已更新模型白名单（共 ${result.modelLimits.length} 个模型）`
+						: "已解除模型白名单限制（允许全部可用模型）",
+			});
+		const msg =
+			result.modelLimits.length > 0
+				? `已更新模型白名单（共 ${result.modelLimits.length} 个模型）`
+				: "已解除模型白名单限制";
+		return c.redirect(
+			`/admin/users/${encodeURIComponent(id)}/gateway?msg=${encodeURIComponent(msg)}`,
+		);
+	} catch (e) {
+		if (e instanceof GatewayError) {
+			if (wantsJson(c)) return fail(e.status, e.code);
+			return c.redirect(
+				`/admin/users/${encodeURIComponent(id)}/gateway?error=${encodeURIComponent(errorLabel(e.code))}`,
+			);
+		}
+		throw e;
+	}
 });
 // Top up a user's admin-owned key wallet. The USD amount is converted to
 // new-api quota units and mirrored into the shared administrator pool.
@@ -537,7 +606,7 @@ function publicUser(u: UserRow) {
 // ======================= resource (skills/mcp/plugin) admin =======================
 
 const RESOURCE_TYPES: ResourcePrimitive[] = ["skill", "mcp", "plugin"];
-const ID_RE = /^[A-Za-z0-9._@/-]+$/;
+const ID_RE = /^(?!.*\.\.)[A-Za-z0-9._@-]+$/;
 
 function redirectResources(c: any, msg: string, error = false) {
 	if (wantsJson(c))

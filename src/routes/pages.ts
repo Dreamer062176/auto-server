@@ -17,7 +17,8 @@ import { audit } from "../gateway-store";
 
 export const pages = new Hono();
 
-const ALLOW_REGISTER = (process.env.ALLOW_REGISTER ?? "1") !== "0";
+// Closed by default for team-internal deployments; set ALLOW_REGISTER=1 to enable self-registration.
+const ALLOW_REGISTER = (process.env.ALLOW_REGISTER ?? "0") === "1";
 const IS_SECURE = (process.env.BASE_URL ?? "").startsWith("https://");
 const dummyPasswordHash = Bun.password.hash(crypto.randomUUID());
 // An initial gateway password is never persisted. Claimable once by its owner.
@@ -28,24 +29,68 @@ const pruneOnboarding = setInterval(() => {
 }, 30000);
 pruneOnboarding.unref();
 
-// —— naive per-IP failure limiter for credential endpoints ——
-const attempts = new Map<string, { count: number; resetAt: number }>();
-function rateLimited(ip: string): boolean {
-	const entry = attempts.get(ip);
-	if (!entry || entry.resetAt < Date.now()) return false;
-	return entry.count >= 10;
+// —— bounded per-IP and per-account failure limiters ——
+const WINDOW_MS = 15 * 60 * 1000;
+const MAX_TRACKED_KEYS = 5000;
+const ipAttempts = new Map<string, { count: number; resetAt: number }>();
+const accountAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function clientIp(c: { req: { header: (name: string) => string | undefined } }): string {
+	const cf = c.req.header("cf-connecting-ip")?.trim();
+	if (cf) return cf.slice(0, 64);
+	const xff = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
+	if (xff) return xff.slice(0, 64);
+	const real = c.req.header("x-real-ip")?.trim();
+	if (real) return real.slice(0, 64);
+	return "unknown";
 }
-function recordFailure(ip: string): void {
+
+function pruneMap(map: Map<string, { count: number; resetAt: number }>, now: number): void {
+	for (const [key, value] of map) {
+		if (value.resetAt < now) map.delete(key);
+	}
+	// Evict oldest entries instead of locking out all users globally on flood.
+	while (map.size >= MAX_TRACKED_KEYS) {
+		const oldest = map.keys().next().value;
+		if (oldest === undefined) break;
+		map.delete(oldest);
+	}
+}
+
+function isLimited(
+	map: Map<string, { count: number; resetAt: number }>,
+	key: string,
+	limit: number,
+): boolean {
+	const entry = map.get(key);
+	if (!entry || entry.resetAt < Date.now()) return false;
+	return entry.count >= limit;
+}
+
+function bumpFailure(
+	map: Map<string, { count: number; resetAt: number }>,
+	key: string,
+): void {
 	const now = Date.now();
-	const entry = attempts.get(ip);
+	pruneMap(map, now);
+	const entry = map.get(key);
 	if (!entry || entry.resetAt < now) {
-		attempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+		map.set(key, { count: 1, resetAt: now + WINDOW_MS });
 	} else {
 		entry.count += 1;
 	}
 }
-function clearFailures(ip: string): void {
-	attempts.delete(ip);
+
+function rateLimited(ipKey: string, accountKey: string): boolean {
+	return isLimited(ipAttempts, ipKey, 20) || isLimited(accountAttempts, accountKey, 10);
+}
+function recordFailure(ipKey: string, accountKey: string): void {
+	bumpFailure(ipAttempts, ipKey);
+	bumpFailure(accountAttempts, accountKey);
+}
+function clearFailures(ipKey: string, accountKey: string): void {
+	accountAttempts.delete(accountKey);
+	ipAttempts.delete(ipKey);
 }
 
 /** Only allow relative paths we own as post-login targets. */
@@ -76,12 +121,9 @@ pages.post("/login", async (c) => {
 		.trim()
 		.toLowerCase();
 	const password = String(form.get("password") ?? "");
-	const ip = `account:${email.slice(0, 254)}`;
-	for (const [key, value] of attempts)
-		if (value.resetAt < Date.now()) attempts.delete(key);
-	if (attempts.size >= 10000 && !attempts.has(ip))
-		return fail(429, "login_busy");
-	if (rateLimited(ip)) {
+	const ipKey = `ip:${clientIp(c)}`;
+	const accountKey = `account:${email.slice(0, 254)}`;
+	if (rateLimited(ipKey, accountKey)) {
 		return c.html(
 			loginPage({
 				next: safeNext(String(form.get("next") ?? "")),
@@ -107,7 +149,7 @@ pages.post("/login", async (c) => {
 		.verify(password, user?.password_hash ?? (await dummyPasswordHash))
 		.catch(() => false);
 	if (!user || !valid) {
-		recordFailure(ip);
+		recordFailure(ipKey, accountKey);
 		return c.html(
 			loginPage({
 				next,
@@ -127,9 +169,7 @@ pages.post("/login", async (c) => {
 			401,
 		);
 	}
-	clearFailures(ip);
-	for (const [key, value] of attempts)
-		if (value.resetAt < Date.now()) attempts.delete(key);
+	clearFailures(ipKey, accountKey);
 	updateLastLogin(user.id);
 	const sessionId = createWebSession(user.id);
 	setCookie(c, "sid", sessionId, {

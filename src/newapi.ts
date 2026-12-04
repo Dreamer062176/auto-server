@@ -181,8 +181,8 @@ export async function createToken(
 		unlimited_quota: false,
 		expired_time: -1,
 		group: "",
-		model_limits_enabled: false,
-		model_limits: "",
+		model_limits_enabled: config.defaultModelLimits.length > 0,
+		model_limits: config.defaultModelLimits.join(","),
 		allow_ips: "",
 		status: 1,
 		cross_group_retry: false,
@@ -278,6 +278,32 @@ export async function topUpToken(
 		allow_user_quota_query: token.allow_user_quota_query,
 	});
 	if (token.status === 4) await setTokenStatus(token.id, 1);
+	return remoteToken(id);
+}
+/**
+ * Update only model_limits_enabled and model_limits on a token, echoing all
+ * other fields back unchanged so quota, group, expiry, and allow_ips stay intact.
+ */
+export async function updateTokenModels(
+	id: number,
+	models: string[],
+): Promise<RemoteToken> {
+	const normalized = [...new Set(models.map((m) => m.trim()).filter(Boolean))];
+	const token = await remoteToken(id);
+	await adminRequest("/api/token/", "PUT", {
+		id: token.id,
+		name: token.name,
+		remain_quota: token.remain_quota,
+		unlimited_quota: token.unlimited_quota,
+		expired_time: token.expired_time,
+		group: token.group,
+		model_limits_enabled: normalized.length > 0,
+		model_limits: normalized.join(","),
+		allow_ips: token.allow_ips ?? "",
+		status: token.status,
+		cross_group_retry: token.cross_group_retry,
+		allow_user_quota_query: token.allow_user_quota_query,
+	});
 	return remoteToken(id);
 }
 /** Administrator account behind the PAT; used to read and fund the shared pool. */

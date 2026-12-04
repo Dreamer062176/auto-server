@@ -31,6 +31,10 @@ export const config = {
 	// New-api quota units granted to a key at creation; 0 means the admin must
 	// top up before the user can spend. Kept separate from the shared pool.
 	keyInitialQuota: Number(process.env.NEWAPI_KEY_INITIAL_QUOTA ?? 0),
+	defaultModelLimits: (process.env.NEWAPI_DEFAULT_MODEL_LIMITS ?? "")
+		.split(/[,\n]/)
+		.map((item) => item.trim())
+		.filter(Boolean),
 	allowHttp: process.env.ALLOW_INSECURE_GATEWAY === "1",
 };
 if (
